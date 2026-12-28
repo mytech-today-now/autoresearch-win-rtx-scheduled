@@ -72,8 +72,6 @@ jobs:
   verify:
     name: Verify local scripts
     runs-on: windows-latest
-    env:
-      CI_ARTIFACT_ROOT: ${{ runner.temp }}/autoresearch-ci
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -114,6 +112,8 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-PSRepository -Name PSGallery -InstallationPolicy Trusted; Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -ErrorAction SilentlyContinue | Out-Null; Install-Module -Name Pester -RequiredVersion 5.0.0 -Scope CurrentUser -Force -SkipPublisherCheck -AllowClobber -ErrorAction Stop"
 
       - name: Run provider verification
+        env:
+          CI_ARTIFACT_ROOT: ${{ runner.temp }}/autoresearch-ci
         run: |
           New-Item -ItemType Directory -Path $env:CI_ARTIFACT_ROOT -Force | Out-Null
           $providerLog = Join-Path $env:CI_ARTIFACT_ROOT 'provider-verification.log'
@@ -131,6 +131,8 @@ jobs:
           }
 
       - name: Run wrapper verification
+        env:
+          CI_ARTIFACT_ROOT: ${{ runner.temp }}/autoresearch-ci
         run: |
           $wrapperLog = Join-Path $env:CI_ARTIFACT_ROOT 'wrapper-verification.log'
           Start-Transcript -Path $wrapperLog -Force | Out-Null
@@ -148,6 +150,7 @@ jobs:
 
       - name: Run acceptance verification
         env:
+          CI_ARTIFACT_ROOT: ${{ runner.temp }}/autoresearch-ci
           TEMP: ${{ runner.temp }}/autoresearch-ci/tmp
           TMP: ${{ runner.temp }}/autoresearch-ci/tmp
         run: |

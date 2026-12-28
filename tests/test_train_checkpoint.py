@@ -17,7 +17,7 @@ class CheckpointTestCase(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
-        self.root = Path(self.temp_dir.name)
+        self.root = Path(self.temp_dir.name).resolve()
         self.dataset_sha256 = "a" * 64
         self.split_pattern = prepare.SPLIT_PATTERN
         self.special_tokens = list(prepare.SPECIAL_TOKENS)

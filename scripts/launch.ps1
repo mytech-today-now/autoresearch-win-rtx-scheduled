@@ -3441,8 +3441,17 @@ function Read-RunLogMetrics {
 
 function Invoke-Git {
     param([Parameter(Mandatory)][string[]]$GitArgs, [string]$Cwd = $RepoRoot)
-    $out = & git -C $Cwd @GitArgs 2>&1 | Out-String
-    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $out.TrimEnd([char[]]@("`r","`n")) }
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        # Windows PowerShell 5.1 promotes native stderr to RemoteException,
+        # including informational messages from successful Git commands.
+        $ErrorActionPreference = 'Continue'
+        $out = & git -C $Cwd @GitArgs 2>&1 | Out-String
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+    return [pscustomobject]@{ ExitCode = $exitCode; Output = $out.TrimEnd([char[]]@("`r","`n")) }
 }
 
 function Invoke-AutoresearchGit {

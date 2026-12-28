@@ -387,7 +387,7 @@ function script:New-FakeGitCommand {
     )
     $bin = Join-Path $Root 'bin'
     New-Item -ItemType Directory -Path $bin -Force | Out-Null
-    $gitExecutable = (Get-Command git.exe -ErrorAction Stop).Source
+    $gitExecutable = (Get-Command -Name 'git.exe' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $content = @"
 @echo off
 setlocal
@@ -509,7 +509,7 @@ function script:Invoke-BootstrapTestFixture {
         [switch]$FailMergeAfterApply
     )
 
-    $gitExecutable = (Get-Command -Name 'git.exe' -CommandType Application -ErrorAction Stop).Source
+    $gitExecutable = (Get-Command -Name 'git.exe' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $useLocalGitLiteral = if ($UseLocalGit) { '$true' } else { '$false' }
     $allowCloneLiteral = if ($AllowClone) { '$true' } else { '$false' }
     $failMergeAfterApplyLiteral = if ($FailMergeAfterApply) { '$true' } else { '$false' }
@@ -638,6 +638,11 @@ function script:Write-ProviderVerificationFixture {
   }
 }
 '@ -Encoding ASCII
+
+    & git.exe -C $Root init --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the provider verification fixture repository.' }
+    & git.exe -C $Root add -- package.json package-lock.json
+    if ($LASTEXITCODE -ne 0) { throw 'Could not stage the provider verification fixture manifests.' }
 }
 
 function script:Invoke-PowershellCommandForTest {
@@ -796,6 +801,8 @@ function script:New-AutoresearchGitFixture {
 
     & git -C $root init --quiet
     if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the autoresearch iteration fixture.' }
+    & git -C $root config core.longpaths true
+    if ($LASTEXITCODE -ne 0) { throw 'Could not enable long paths in the autoresearch iteration fixture.' }
     & git -C $root add -- .gitignore train.py program.md staged.sentinel unstaged.sentinel committed.sentinel
     if ($LASTEXITCODE -ne 0) { throw 'Could not stage the autoresearch iteration fixture.' }
     & git -C $root -c user.name=IterationTest -c user.email=iteration@example.invalid commit --quiet -m initial
@@ -2167,9 +2174,16 @@ Describe 'Autoresearch experiment worktree transaction' {
                     Output   = $script:AutoresearchGitFaultOutput
                 }
             }
-            $output = & git -C $Cwd @GitArgs 2>&1 | Out-String
+            $previousErrorActionPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $output = & git -C $Cwd @GitArgs 2>&1 | Out-String
+                $exitCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $previousErrorActionPreference
+            }
             return [pscustomobject]@{
-                ExitCode = $LASTEXITCODE
+                ExitCode = $exitCode
                 Output   = $output.TrimEnd([char[]]@("`r","`n"))
             }
         }
@@ -5873,10 +5887,11 @@ Describe 'Task launch supervisor' {
         ($script:supervisorLogs -join "`n") | Should -Match '"attemptCount":1'
         ($script:supervisorLogs -join "`n") | Should -Match '"terminalReason":"child-exit-zero"'
         ($script:supervisorLogs -join "`n") | Should -Match '"schedulerRetryCount":0'
-        $stateFileContents = Get-Content -LiteralPath $script:TaskLaunchStatePath -Raw
-        $stateFileContents | Should -Not -Match 'synthetic-task-supervisor-key'
-        $stateFileContents | Should -Match '"attemptCount": 1'
-        $stateFileContents | Should -Match '"schedulerRetryCount": 0'
+        $stateFileText = Get-Content -LiteralPath $script:TaskLaunchStatePath -Raw
+        $stateFileText | Should -Not -Match 'synthetic-task-supervisor-key'
+        $stateFileContents = $stateFileText | ConvertFrom-Json
+        $stateFileContents.attemptCount | Should -Be 1
+        $stateFileContents.schedulerRetryCount | Should -Be 0
         Should -Invoke Start-Process -Times 0 -Exactly -Scope It
     }
 

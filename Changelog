@@ -4,6 +4,7 @@
 
 - Bootstrap now requires an operator-reviewed full commit SHA for canonical checkout and updates, validates repository identity and fast-forward eligibility before changing files, and keeps a known-good revision for rollback.
 - Training iterations now require explicit review of generated code, run in a fail-closed Windows AppContainer, use isolated worktrees, and share a repository lock with RunNow. RunLoop retries remain bounded inside the loop; Task Scheduler does not restart the task automatically.
+- Git command output now treats successful Windows PowerShell 5.1 stderr diagnostics as output while preserving the native exit code, so normal worktree messages do not stop iterations.
 - Before cloud-provider edits, the launcher previews the captured source and results context that will be sent; canceling prevents the request. Scheduled-task replacement validates the new task before updating the existing registration. Cloud scheduled runs require a per-user Windows Credential Manager entry, and unattended S4U cloud tasks are rejected. API keys are excluded from bootstrap arguments and handed to the canonical child through a one-use user-scoped pipe.
 - Run-start metadata records model identity when exposed by Ollama. Aggregate launcher logs have bounded rotation, and tokenizer-cache updates use exclusive same-directory temporary files followed by atomic replacement.
 - Windows CI now covers Python 3.10 and 3.11. The PowerShell runner and WPF validation and accessibility paths have also been strengthened.

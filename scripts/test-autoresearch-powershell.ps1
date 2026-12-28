@@ -45,6 +45,26 @@ foreach ($entry in $modulePathEntries) {
 if (-not $activeRootIncluded) {
     $modulePathEntries.Insert(0, $activeModuleRoot)
 }
+
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $myDocumentsRoot = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::MyDocuments)
+    if (-not [string]::IsNullOrWhiteSpace($myDocumentsRoot)) {
+        $desktopUserModuleRoot = Join-Path $myDocumentsRoot 'WindowsPowerShell\Modules'
+        $desktopUserModuleRootNormalized = [System.IO.Path]::GetFullPath($desktopUserModuleRoot).TrimEnd([char[]]@('\', '/'))
+        $desktopUserRootIncluded = $false
+        foreach ($entry in $modulePathEntries) {
+            try { $normalizedEntry = [System.IO.Path]::GetFullPath($entry).TrimEnd([char[]]@('\', '/')) } catch { $normalizedEntry = $entry.TrimEnd([char[]]@('\', '/')) }
+            if ([string]::Equals($normalizedEntry, $desktopUserModuleRootNormalized, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $desktopUserRootIncluded = $true
+                break
+            }
+        }
+        if (-not $desktopUserRootIncluded) {
+            $modulePathEntries.Insert(0, $desktopUserModuleRoot)
+        }
+    }
+}
+
 $env:PSModulePath = $modulePathEntries -join [System.IO.Path]::PathSeparator
 
 $requiredPesterVersion = [version]'5.0.0'

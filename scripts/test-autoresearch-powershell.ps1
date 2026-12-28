@@ -111,6 +111,21 @@ try {
     Write-Output ('Pester summary: total={0} passed={1} failed={2} skipped={3} not-run={4}' -f $result.TotalCount, $result.PassedCount, $result.FailedCount, $result.SkippedCount, $result.NotRunCount)
     foreach ($failed in $result.Failed) {
         Write-Output ('Failed test: ' + $failed.ExpandedName)
+        $errorRecordProperty = $failed.PSObject.Properties['ErrorRecord']
+        if ($null -eq $errorRecordProperty -or $null -eq $errorRecordProperty.Value) {
+            continue
+        }
+
+        $failureRecord = $errorRecordProperty.Value
+        $failureException = $failureRecord.Exception
+        $failureMessage = if ($null -ne $failureException) { [string]$failureException.Message } else { [string]$failureRecord }
+        $failureMessage = ($failureMessage -split "`r?`n", 2)[0]
+        $failureMessage = $failureMessage -replace '(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*\S+', '$1=<redacted>'
+        $failurePath = [string]$failureRecord.InvocationInfo.ScriptName
+        $failureFile = if ([string]::IsNullOrWhiteSpace($failurePath)) { '<unknown>' } else { [System.IO.Path]::GetFileName($failurePath) }
+        $failureLine = [int]$failureRecord.InvocationInfo.ScriptLineNumber
+        $failureType = if ($null -ne $failureException) { $failureException.GetType().FullName } else { '<unknown>' }
+        Write-Output ('Failure detail: {0}:{1} {2}: {3}' -f $failureFile, $failureLine, $failureType, $failureMessage)
     }
 
     if ($result.FailedCount -gt 0) {

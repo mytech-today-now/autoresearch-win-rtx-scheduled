@@ -24,6 +24,14 @@ function New-TestRoot {
     return $path
 }
 
+function Get-TestGitExecutablePath {
+    $gitCommand = Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    if ($null -eq $gitCommand -or [string]::IsNullOrWhiteSpace($gitCommand.Source)) {
+        throw "Could not resolve a Git executable for the acceptance fixture."
+    }
+    return [string]$gitCommand.Source
+}
+
 function New-DirectoryIfMissing {
     param([Parameter(Mandatory)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -60,7 +68,7 @@ function Write-ProviderVerificationFixture {
   }
 }
 '@ -Encoding ASCII
-    $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+    $git = Get-TestGitExecutablePath
     & $git -C $Root init --quiet 2>&1 | Out-Null
     Assert-True ($LASTEXITCODE -eq 0) "Could not initialize the disposable provider-verification repository."
 }
@@ -261,7 +269,7 @@ function Test-RevisionPinnedBootstrapRecovery {
     }
 
     try {
-        $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+        $git = Get-TestGitExecutablePath
         $remote = Join-Path $root "remote.git"
         $seed = Join-Path $root "seed"
         $canonical = Join-Path (Join-Path $root "myTech.Today") "autoresearch-win-rtx-scheduled"
@@ -459,7 +467,7 @@ function Test-ProviderTrackedEnvironmentPolicy {
 
     try {
         Write-ProviderVerificationFixture -Root $root
-        $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+        $git = Get-TestGitExecutablePath
         $environmentPath = Join-Path $root '.env'
         $environmentExamplePath = Join-Path $root '.env.example'
         $readGuardPath = Join-Path $root 'scripts\issue17-env-read-guard.mjs'

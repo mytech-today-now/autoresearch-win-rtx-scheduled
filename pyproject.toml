@@ -1,7 +1,7 @@
 [project]
 name = "autoresearch"
-version = "0.1.0"
-description = "Autonomous pretraining research swarm"
+version = "0.2.0"
+description = "Autoresearch training experiments for Windows desktop NVIDIA GPUs with PowerShell scheduling"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

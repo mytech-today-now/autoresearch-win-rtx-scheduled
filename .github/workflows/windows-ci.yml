@@ -12,19 +12,23 @@ defaults:
     shell: pwsh
 
 jobs:
-  verify:
-    name: Verify local scripts
+  python-compatibility:
+    name: Python ${{ matrix.python-version }} compatibility
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11"]
     env:
-      CI_ARTIFACT_ROOT: ${{ runner.temp }}/autoresearch-ci
+      CI_PYTHON_VERSION: ${{ matrix.python-version }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "${{ matrix.python-version }}"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v10
@@ -33,10 +37,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      # Test-only sync: install locked dependencies without installing the application package or changing its dependency set.
-      # The lock pins CUDA 12.8 Torch, which can make setup large; these suites use CPU paths and mocked data access.
+      # Keep the CUDA 12.8 Torch lock; these suites exercise CPU paths and mocked data access.
       - name: Install locked Python dependencies
-        run: uv sync --locked --no-install-project
+        run: uv sync --locked --no-install-project --python $env:CI_PYTHON_VERSION
 
       - name: Run locked Python unittest suites
         env:
@@ -46,10 +49,11 @@ jobs:
             'test_prepare',
             'test_train_checkpoint',
             'test_train_autotune',
-            'test_optimized_validation'
+            'test_optimized_validation',
+            'test_windows_python_compatibility'
           )
           $testOutput = @(
-            uv run --locked --no-sync python -m unittest discover -s tests -v 2>&1
+            uv run --locked --no-sync --python $env:CI_PYTHON_VERSION python -m unittest discover -s tests -v 2>&1
           )
           $testExitCode = $LASTEXITCODE
           Write-Output $testOutput
@@ -64,6 +68,20 @@ jobs:
               throw "Python unittest discovery did not invoke $suite."
             }
           }
+
+  verify:
+    name: Verify local scripts
+    runs-on: windows-latest
+    env:
+      CI_ARTIFACT_ROOT: ${{ runner.temp }}/autoresearch-ci
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
       - name: Validate workflow syntax
         run: |

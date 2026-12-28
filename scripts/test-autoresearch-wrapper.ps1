@@ -48,6 +48,7 @@ $requiredParameters = @(
     @{ Name = "Unregister"; Description = "task removal switch" }
     @{ Name = "Update"; Description = "update switch" }
     @{ Name = "NoBootstrap"; Description = "bootstrap bypass switch" }
+    @{ Name = "BootstrapRevision"; Description = "reviewed full bootstrap commit SHA" }
     @{ Name = "NoGui"; Description = "headless launcher switch" }
     @{ Name = "Debug"; Description = "debug logging switch" }
 )

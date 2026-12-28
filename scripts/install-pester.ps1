@@ -4,10 +4,10 @@
     Ensures Pester 5.0.0 is installed for the current user.
 
 .DESCRIPTION
-    The PowerShell tests in this repository are run directly from
-    tests/launch.Tests.ps1. That file calls this bootstrap script when the
-    required Pester version is missing so contributors do not have to guess
-    which shell family or module path needs to be primed first.
+    The PowerShell tests in this repository are run by
+    scripts/test-autoresearch-powershell.ps1. That runner calls this bootstrap
+    script when the required Pester version is missing so contributors do not
+    have to guess which shell family or module path needs to be primed first.
 
     Run the script from the same PowerShell host you plan to use for the
     tests:
@@ -16,7 +16,7 @@
       pwsh       -NoProfile -ExecutionPolicy Bypass -File scripts/install-pester.ps1
 
     The script installs Pester 5.0.0 into the current user's module path and
-    leaves the module ready for Import-Module by the test file.
+    leaves the module ready for Import-Module by the test runner.
 #>
 
 [CmdletBinding()]
@@ -89,5 +89,5 @@ Run:
 or:
   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install-pester.ps1
 Then rerun:
-  pwsh -NoProfile -File tests/launch.Tests.ps1
+  pwsh -NoProfile -File scripts/test-autoresearch-powershell.ps1
 "@

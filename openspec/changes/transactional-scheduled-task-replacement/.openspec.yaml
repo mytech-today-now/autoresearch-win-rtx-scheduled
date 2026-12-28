@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-20
+goal: Prepare and validate the replacement task before mutation; replace in
+  place and restore the prior definition on failure with a distinct rollback
+  failure.

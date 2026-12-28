@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-20
+goal: Make scheduled cloud credential setup explicit and fail closed without
+  exposing GUI-entered keys

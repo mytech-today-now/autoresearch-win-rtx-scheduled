@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-20
+goal: Preserve the current launcher flow while passing synthetic credentials
+  only through a current-user protected short-lived handoff, with fail-closed
+  cleanup and regression coverage.

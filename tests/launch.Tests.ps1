@@ -1,41 +1,18 @@
 #Requires -Version 5.1
 
-$script:RequiredPesterVersion = [version]'5.0.0'
-$script:PesterBootstrapScript = Join-Path $PSScriptRoot '..\scripts\install-pester.ps1'
-function Test-RunningUnderPesterDiscovery {
-    $stack = Get-PSCallStack
-    return [bool]($stack | Where-Object {
-        $_.Command -in @('Invoke-Pester', 'Discover-Test', 'Invoke-BlockContainer', 'Invoke-Test')
-    })
-}
-
-if (-not (Test-RunningUnderPesterDiscovery)) {
-    if (-not (Test-Path -LiteralPath $script:PesterBootstrapScript)) {
-        throw "Pester $($script:RequiredPesterVersion) is required, but the bootstrap script was not found at '$script:PesterBootstrapScript'."
-    }
-
-    & $script:PesterBootstrapScript -RequiredVersion $script:RequiredPesterVersion
-
-    $shell = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
-    $quotedSelf = "'" + ($PSCommandPath -replace "'", "''") + "'"
-    $command = @"
-`$ErrorActionPreference = 'Stop'
-Import-Module Pester -RequiredVersion $($script:RequiredPesterVersion) -Force
-`$result = Invoke-Pester -Path $quotedSelf -Output Detailed -PassThru
-if (`$result.FailedCount -gt 0) { exit 1 }
-exit 0
-"@
-    & $shell -NoProfile -ExecutionPolicy Bypass -Command $command
-    exit $LASTEXITCODE
-}
-
 function script:Get-LaunchFixtureState {
     $state = [ordered]@{}
     foreach ($name in @(
         'LogDir',
         'AggregateLog',
+        'AggregateLogMaxBytes',
+        'AggregateLogArchiveRetentionCount',
+        'AggregateLogMutexWaitMilliseconds',
+        'DebugEnabled',
         'RunLogPath',
         'AutoresearchLoopLock',
+        'AutoresearchIsolationSession',
+        'AutoresearchIsolationPoisoned',
         'LogRetentionCount',
         'LogRetentionDays',
         'TaskLaunchStatePath',
@@ -60,6 +37,8 @@ function script:Get-LaunchFixtureState {
         'TaskName',
         'TaskPath',
         'ScheduledTaskAuthor',
+        'ScheduledCredentialTargetPrefix',
+        'ApiKeyPipeEnvironmentVariable',
         'TaskFixtureRoot',
         'ScheduleFrequency',
         'ScheduleTime',
@@ -96,7 +75,13 @@ function script:Initialize-LaunchFixtureState {
     $logDir = Join-Path (Join-Path $env:HOMEDRIVE 'myTech.Today') 'logs'
     $script:LogDir = $logDir
     $script:AggregateLog = Join-Path $logDir 'autoresearch.jsonl'
+    $script:AggregateLogMaxBytes = 10MB
+    $script:AggregateLogArchiveRetentionCount = 3
+    $script:AggregateLogMutexWaitMilliseconds = 30000
+    $script:DebugEnabled = $false
     $script:RunLogPath = $null
+    $script:AutoresearchIsolationSession = $null
+    $script:AutoresearchIsolationPoisoned = $false
     $script:LogRetentionCount = 25
     $script:LogRetentionDays = 14
     $script:TaskLaunchStatePath = Join-Path $logDir 'autoresearch-task-launch.json'
@@ -149,7 +134,13 @@ BeforeAll {
     # script's top-level main flow (preflight, GUI, task registration) does
     # not execute when the test file loads.
     $wanted = @(
+        'ConvertTo-ForwardArgs',
         'ConvertTo-SingleQuotedLiteral',
+        'New-ProtectedApiKeyPipe',
+        'Receive-ProtectedApiKey',
+        'Format-WindowsProcessArguments',
+        'Start-ProtectedApiKeyProcess',
+        'Start-ProtectedApiKeyChild',
         'Format-CommandLine',
         'Format-CommandLineArgumentList',
         'ConvertTo-WeekdayMask',
@@ -166,6 +157,8 @@ BeforeAll {
         'Get-ScheduledTaskDescription',
         'Get-TaskLauncherPlan',
         'Get-TaskXml',
+        'Assert-LauncherTaskXml',
+        'Get-LauncherErrorExitCode',
         'Invoke-TaskLaunchSupervisor',
         'Test-ScheduleTime',
         'Get-TaskTrigger',
@@ -174,6 +167,16 @@ BeforeAll {
         'Get-ProviderApiKeyEnvironmentName',
         'Clear-ProviderApiKeyEnvironment',
         'Set-WorkloadEnvironment',
+        'Get-RunModelIdentityMetadata',
+        'Get-RunLogOllamaEndpoint',
+        'Write-RunStartMetadata',
+        'Invoke-Workload',
+        'Get-CurrentWindowsUserSid',
+        'Get-ScheduledCredentialTarget',
+        'Read-WindowsGenericCredential',
+        'Get-ScheduledCredentialSetupGuidance',
+        'Get-ScheduledProviderCredential',
+        'Assert-ScheduledProviderCredentialAvailable',
         'Invoke-CheckpointRetention',
         'Get-VersionToken',
         'ConvertTo-VersionObject',
@@ -200,10 +203,27 @@ BeforeAll {
         'Assert-AutoresearchSourceCheckoutClean',
         'Get-CurrentBestValBpb',
         'Initialize-ResultsTsv',
+        'New-AiPoweredEditPromptData',
+        'Get-AiPromptProviderScope',
+        'New-AiPromptDisclosure',
+        'Show-AiPromptDisclosureWindow',
+        'Show-AiPromptDisclosureConsole',
+        'Show-AiPromptDisclosure',
+        'Confirm-AiPromptDisclosure',
         'Invoke-AiPoweredEdit',
         'Invoke-AutoresearchGit',
         'Get-AutoresearchProcessTreeIds',
         'Stop-AutoresearchProcessTree',
+        'Initialize-AutoresearchAppContainerNative',
+        'Assert-AutoresearchSandboxPath',
+        'Invoke-AutoresearchAppContainerAcl',
+        'Initialize-AutoresearchIsolationSession',
+        'Remove-AutoresearchIsolationSession',
+        'Get-AutoresearchTrainingEnvironment',
+        'Start-AutoresearchAppContainerProcess',
+        'Start-AutoresearchTrainingChild',
+        'Complete-AutoresearchTrainingChild',
+        'Move-AutoresearchIterationCheckpoints',
         'Invoke-AutoresearchIteration',
         'Assert-AutoresearchGeneratedCodeReviewAvailable',
         'Confirm-AutoresearchGeneratedCode',
@@ -243,7 +263,23 @@ BeforeAll {
         'Set-LauncherDirectoryAcl',
         'Ensure-LauncherDirectoryAcl',
         'Initialize-LauncherStorage',
+        'Get-AggregateLogArchivePaths',
+        'Get-AggregateLogMutexName',
+        'Move-AggregateLogFile',
+        'Replace-AggregateLogFile',
+        'Write-AggregateLogLineToFile',
+        'Get-AggregateLogRetentionPlan',
+        'Complete-AggregateLogRetention',
+        'New-AggregateLogArchivePath',
+        'New-AggregateContinuationLine',
+        'New-AggregateRetentionOutcomeLine',
+        'Get-AggregateLogBoundedLine',
+        'Compact-AggregateLogIfNeeded',
+        'Restore-AggregateLogHandoff',
+        'Invoke-AggregateLogRotation',
+        'Add-AggregateLogEntry',
         'Get-TaskLaunchStatePath',
+        'Get-TaskLaunchExitDisposition',
         'Register-LauncherTask',
         'Unregister-LauncherTask',
         'Get-RegisteredLauncherTask',
@@ -263,6 +299,8 @@ BeforeAll {
     $script:TaskName = 'Autoresearch-Train'
     $script:TaskPath = '\myTech.Today\'
     $script:ScheduledTaskAuthor = 'myTech.Today (sales@mytech.today)'
+    $script:ScheduledCredentialTargetPrefix = 'myTech.Today/autoresearch-win-rtx-scheduled'
+    $script:ApiKeyPipeEnvironmentVariable = 'AUTORESEARCH_API_KEY_PIPE'
 
     # Provide a stub when running on hosts without the Windows ScheduledTasks
     # module so Mock has a target to replace.
@@ -285,6 +323,20 @@ function script:New-TestRoot {
     $path = Join-Path $env:TEMP ("autoresearch-$Name-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $path -Force | Out-Null
     return $path
+}
+
+function script:Remove-TestRoot {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $tempPrefix = $tempRoot + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $fullPath.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Refusing to remove a bootstrap fixture outside the temporary directory.'
+    }
+    if (Test-Path -LiteralPath $fullPath -PathType Container) {
+        Remove-Item -LiteralPath $fullPath -Recurse -Force -ErrorAction Stop
+    }
 }
 
 function script:Write-RunLogFixture {
@@ -324,7 +376,7 @@ function script:Write-RunLogFixture {
 }
 
 function script:ConvertTo-SingleQuotedLiteral {
-    param([Parameter(Mandatory)][string]$Value)
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
     return "'" + ($Value -replace "'", "''") + "'"
 }
 
@@ -403,6 +455,44 @@ function script:New-TemporaryGitRepository {
     }
 }
 
+function script:New-LocalBootstrapGitFixture {
+    param([Parameter(Mandatory)][string]$Root)
+
+    $remote = Join-Path $Root 'origin.git'
+    $seed = Join-Path $Root 'seed'
+    $canonical = Join-Path $Root 'canonical'
+    & git.exe init --bare --quiet $remote
+    if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the disposable bare Git remote.' }
+
+    $seedFiles = New-TemporaryGitRepository -Root $seed -OriginUrl $remote
+    & git.exe -C $seed push --quiet origin main
+    if ($LASTEXITCODE -ne 0) { throw 'Could not publish the initial local fixture commit.' }
+    & git.exe -C $remote symbolic-ref HEAD refs/heads/main
+    if ($LASTEXITCODE -ne 0) { throw 'Could not set the local bare remote default branch.' }
+
+    & git.exe clone --quiet --branch main $remote $canonical
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create the disposable canonical Git clone.' }
+    $priorRevision = (& git.exe -C $canonical rev-parse --verify 'HEAD^{commit}').Trim()
+
+    Set-Content -LiteralPath $seedFiles.TrackedPath -Value 'target revision content' -Encoding ASCII
+    & git.exe -C $seed add -- tracked.txt
+    if ($LASTEXITCODE -ne 0) { throw 'Could not stage the moved-main fixture commit.' }
+    & git.exe -C $seed -c user.name=BootstrapTest -c user.email=bootstrap@example.invalid commit --quiet -m moved-main
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create the moved-main fixture commit.' }
+    & git.exe -C $seed push --quiet origin main
+    if ($LASTEXITCODE -ne 0) { throw 'Could not move the disposable remote main branch.' }
+    $targetRevision = (& git.exe -C $seed rev-parse --verify 'HEAD^{commit}').Trim()
+
+    return [pscustomobject]@{
+        Remote         = $remote
+        Seed           = $seed
+        Canonical      = $canonical
+        PriorRevision  = $priorRevision
+        TargetRevision = $targetRevision
+        TrackedPath    = Join-Path $canonical 'tracked.txt'
+    }
+}
+
 function script:Invoke-BootstrapTestFixture {
     param(
         [Parameter(Mandatory)][string]$ScriptPath,
@@ -410,12 +500,21 @@ function script:Invoke-BootstrapTestFixture {
         [Parameter(Mandatory)][string]$GitBin,
         [Parameter(Mandatory)][string]$Root,
         [Parameter(Mandatory)][string]$RepoUrl,
-        [int]$PullExitCode = 0,
+        [int]$FetchExitCode = 0,
         [int]$ChildExitCode = 0,
-        [string[]]$ForwardArgs = @()
+        [string[]]$ForwardArgs = @(),
+        [AllowEmptyString()][string]$BootstrapRevision = '',
+        [switch]$UseLocalGit,
+        [switch]$AllowClone,
+        [switch]$FailMergeAfterApply
     )
 
     $gitExecutable = (Get-Command -Name 'git.exe' -CommandType Application -ErrorAction Stop).Source
+    $useLocalGitLiteral = if ($UseLocalGit) { '$true' } else { '$false' }
+    $allowCloneLiteral = if ($AllowClone) { '$true' } else { '$false' }
+    $failMergeAfterApplyLiteral = if ($FailMergeAfterApply) { '$true' } else { '$false' }
+    $targetRevisionLiteral = "'" + ($BootstrapRevision -replace "'", "''") + "'"
+    $fetchExitCodeLiteral = [string]$FetchExitCode
     $startProcessLog = Join-Path $Root 'start-process.log'
     $removeItemLog = Join-Path $Root 'remove-item.log'
     $command = @"
@@ -443,29 +542,49 @@ function Remove-Item {
     [System.IO.File]::AppendAllText($(ConvertTo-SingleQuotedLiteral $removeItemLog), (`$LiteralPath + [Environment]::NewLine))
 }
 `$env:PATH = $(ConvertTo-SingleQuotedLiteral $GitBin) + ';' + `$env:PATH
+`$useLocalGit = $useLocalGitLiteral
+`$allowClone = $allowCloneLiteral
+`$failMergeAfterApply = $failMergeAfterApplyLiteral
+`$targetRevision = $targetRevisionLiteral
+`$fetchExitCode = $fetchExitCodeLiteral
 function git {
     `$gitArguments = @(`$args)
     [System.IO.File]::AppendAllText($(ConvertTo-SingleQuotedLiteral (Join-Path $Root 'git-invocations.log')), (`$gitArguments -join ' ') + [Environment]::NewLine)
     if (`$gitArguments.Count -gt 0 -and `$gitArguments[0] -ieq 'clone') {
+        if (`$allowClone) {
+            & $(ConvertTo-SingleQuotedLiteral $gitExecutable) @gitArguments 2>`$null
+            `$global:LASTEXITCODE = `$LASTEXITCODE
+            return
+        }
         `$global:LASTEXITCODE = 81
         return
     }
-    if (`$gitArguments.Count -ge 3 -and `$gitArguments[0] -ieq '-C' -and `$gitArguments[2] -ieq 'pull') {
-        if (`$gitArguments.Count -ge 6 -and `$gitArguments[3] -ieq '--ff-only' -and `$gitArguments[4] -ieq 'origin' -and `$gitArguments[5] -ieq 'main') {
-            `$global:LASTEXITCODE = $PullExitCode
-        } else {
-            `$global:LASTEXITCODE = 83
-        }
+    if (-not `$useLocalGit -and `$gitArguments.Count -ge 3 -and `$gitArguments[0] -ieq '-C' -and `$gitArguments[2] -ieq 'fetch') {
+        `$global:LASTEXITCODE = `$fetchExitCode
         return
     }
-    & $(ConvertTo-SingleQuotedLiteral $gitExecutable) @gitArguments
+    if (-not `$useLocalGit -and `$gitArguments.Count -ge 5 -and `$gitArguments[0] -ieq '-C' -and
+        `$gitArguments[2] -ieq 'rev-parse' -and `$gitArguments[3] -ieq '--verify' -and
+        `$gitArguments[4] -ceq 'FETCH_HEAD^{commit}') {
+        Write-Output `$targetRevision
+        `$global:LASTEXITCODE = 0
+        return
+    }
+    if (`$failMergeAfterApply -and `$gitArguments.Count -ge 4 -and `$gitArguments[0] -ieq '-C' -and `$gitArguments[2] -ieq 'merge') {
+        & $(ConvertTo-SingleQuotedLiteral $gitExecutable) @gitArguments 2>`$null
+        `$mergeExitCode = `$LASTEXITCODE
+        `$global:LASTEXITCODE = if (`$mergeExitCode -eq 0) { 86 } else { `$mergeExitCode }
+        return
+    }
+    & $(ConvertTo-SingleQuotedLiteral $gitExecutable) @gitArguments 2>`$null
     `$global:LASTEXITCODE = `$LASTEXITCODE
 }
 . $(ConvertTo-SingleQuotedLiteral $ScriptPath)
 Set-Variable -Scope Script -Name CanonicalRepo -Value $(ConvertTo-SingleQuotedLiteral $CanonicalRepo) -Force
+Set-Variable -Scope Script -Name InstallRoot -Value $(ConvertTo-SingleQuotedLiteral (Split-Path -Parent $CanonicalRepo)) -Force
 Set-Variable -Scope Script -Name CanonicalScript -Value $(ConvertTo-SingleQuotedLiteral (Join-Path $CanonicalRepo 'scripts\launch.ps1')) -Force
 Set-Variable -Scope Script -Name RepoUrl -Value $(ConvertTo-SingleQuotedLiteral $RepoUrl) -Force
-Invoke-Bootstrap -ForwardArgs @($(($ForwardArgs | ForEach-Object { ConvertTo-SingleQuotedLiteral $_ }) -join ','))
+Invoke-Bootstrap -ForwardArgs @($(($ForwardArgs | ForEach-Object { ConvertTo-SingleQuotedLiteral $_ }) -join ',')) -BootstrapRevision $targetRevisionLiteral
 "@
 
     return Invoke-PowershellCommandForTest -Command $command -Environment @{ PATH = "$GitBin;$env:PATH" }
@@ -754,6 +873,7 @@ function script:New-AutoresearchLoopProcessFixture {
         ResultsPath      = $resultsPath
         AiCallsPath      = Join-Path $gitFixture.Container 'ai-calls.txt'
         GitMutationsPath = Join-Path $gitFixture.Container 'git-mutations.txt'
+        TrainerWritesPath = Join-Path $gitFixture.Container 'trainer-writes.txt'
     }
 }
 
@@ -770,18 +890,21 @@ function script:Get-AutoresearchLoopWorkerPaths {
         RunId            = $RunId
         AiCallsPath      = $Fixture.AiCallsPath
         GitMutationsPath = $Fixture.GitMutationsPath
+        TrainerWritesPath = $Fixture.TrainerWritesPath
         ResultsPath      = $Fixture.ResultsPath
         ReadyPath        = Join-Path $Fixture.Container "$RunId.ready"
         ReleasePath      = Join-Path $Fixture.Container "$RunId.release"
+        TrainerReadyPath = Join-Path $Fixture.Container "$RunId.trainer-ready"
         StdOutPath       = Join-Path $Fixture.Container "$RunId.stdout.txt"
         StdErrPath       = Join-Path $Fixture.Container "$RunId.stderr.txt"
+        OutputCaptured   = $false
     }
 }
 
 function script:Start-AutoresearchLoopWorker {
     param(
         [Parameter(Mandatory)][psobject]$Paths,
-        [ValidateSet('RunLoop', 'Abandon')][string]$Mode = 'RunLoop'
+        [ValidateSet('RunLoop', 'RunNow', 'Abandon')][string]$Mode = 'RunLoop'
     )
 
     $workerPath = Join-Path $PSScriptRoot 'fixtures\autoresearch-loop-worker.ps1'
@@ -796,14 +919,124 @@ function script:Start-AutoresearchLoopWorker {
         '-RunId', $Paths.RunId,
         '-AiCallsPath', ('"{0}"' -f $Paths.AiCallsPath),
         '-GitMutationsPath', ('"{0}"' -f $Paths.GitMutationsPath),
+        '-TrainerWritesPath', ('"{0}"' -f $Paths.TrainerWritesPath),
         '-ResultsPath', ('"{0}"' -f $Paths.ResultsPath),
         '-ReadyPath', ('"{0}"' -f $Paths.ReadyPath),
         '-ReleasePath', ('"{0}"' -f $Paths.ReleasePath)
     )
 
-    return Start-Process -FilePath (Get-PwshExePath) -ArgumentList $arguments `
-        -PassThru -WindowStyle Hidden `
-        -RedirectStandardOutput $Paths.StdOutPath -RedirectStandardError $Paths.StdErrPath
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = Get-PwshExePath
+    $startInfo.Arguments = $arguments -join ' '
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    if (-not $process.Start()) {
+        throw "Could not start loop worker '$($Paths.RunId)'."
+    }
+    return $process
+}
+
+function script:Save-AutoresearchLoopWorkerOutput {
+    param(
+        [Parameter(Mandatory)][System.Diagnostics.Process]$Process,
+        [Parameter(Mandatory)][psobject]$Paths
+    )
+
+    if ($Paths.OutputCaptured -or -not $Process.HasExited) { return }
+    $Process.WaitForExit()
+    [System.IO.File]::WriteAllText($Paths.StdOutPath, $Process.StandardOutput.ReadToEnd())
+    [System.IO.File]::WriteAllText($Paths.StdErrPath, $Process.StandardError.ReadToEnd())
+    $Paths.OutputCaptured = $true
+}
+
+function script:Assert-AutoresearchWorkloadContention {
+    param(
+        [Parameter(Mandatory)][ValidateSet('RunLoop', 'RunNow')][string]$OwnerMode,
+        [Parameter(Mandatory)][ValidateSet('RunLoop', 'RunNow')][string]$ContenderMode,
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    $fixture = New-AutoresearchLoopProcessFixture -Name $Name
+    $script:LoopLockFixtures += $fixture.GitFixture
+    $ownerPaths = Get-AutoresearchLoopWorkerPaths -Fixture $fixture -RunId 'owner'
+    $owner = Start-AutoresearchLoopWorker -Paths $ownerPaths -Mode $OwnerMode
+    $script:LoopLockWorkers += $owner
+    $script:LoopLockWorkerRecords += [pscustomobject]@{ Paths = $ownerPaths }
+    Wait-AutoresearchLoopWorkerReady -Process $owner -Paths $ownerPaths
+
+    $ownerPid = [int]((Get-Content -LiteralPath $ownerPaths.ReadyPath -Raw) -split '\|')[1]
+    $identity = Get-AutoresearchLoopLockIdentity -RepoRootPath $fixture.Root
+    $logHashBeforeContender = Get-AutoresearchFixtureHash -Path $fixture.RunLogPath
+    $resultsHashBeforeContender = Get-AutoresearchFixtureHash -Path $fixture.ResultsPath
+    $contenderPaths = Get-AutoresearchLoopWorkerPaths -Fixture $fixture -RunId 'contender'
+    $contender = Start-AutoresearchLoopWorker -Paths $contenderPaths -Mode $ContenderMode
+    $script:LoopLockWorkers += $contender
+    $script:LoopLockWorkerRecords += [pscustomobject]@{ Paths = $contenderPaths }
+
+    $contentionDeadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ([DateTime]::UtcNow -lt $contentionDeadline) {
+        if ($contender.WaitForExit(50)) { break }
+        if ((Test-Path -LiteralPath $contenderPaths.TrainerReadyPath -PathType Leaf) -or
+            (Test-Path -LiteralPath $contenderPaths.ReadyPath -PathType Leaf)) {
+            throw "Contender $ContenderMode started its fake trainer while $OwnerMode owned the repository lock."
+        }
+    }
+    if (-not $contender.WaitForExit(50)) {
+        $trainerStarted = Test-Path -LiteralPath $contenderPaths.TrainerReadyPath -PathType Leaf
+        $stdout = if (Test-Path -LiteralPath $contenderPaths.StdOutPath) { Get-Content -LiteralPath $contenderPaths.StdOutPath -Raw } else { '' }
+        $stderr = if (Test-Path -LiteralPath $contenderPaths.StdErrPath) { Get-Content -LiteralPath $contenderPaths.StdErrPath -Raw } else { '' }
+        throw "Contender $ContenderMode did not report busy before the deadline; fakeTrainerStarted=$trainerStarted stdout=$stdout stderr=$stderr"
+    }
+    $contender.Refresh()
+    $contender.HasExited | Should -BeTrue
+    $contender.ExitCode | Should -Be 2
+    Save-AutoresearchLoopWorkerOutput -Process $contender -Paths $contenderPaths
+    $contenderOutput = Get-Content -LiteralPath $contenderPaths.StdOutPath -Raw
+    $contenderLabel = if ($ContenderMode -eq 'RunLoop') { 'loop' } else { 'RunNow' }
+    $contenderOutput | Should -Match "Autoresearch $contenderLabel busy"
+    $contenderOutput | Should -Match $OwnerMode
+    $contenderOutput | Should -Match "PID $ownerPid"
+
+    $ownerRecord = Read-AutoresearchLoopLockOwner -Path $identity.OwnerPath
+    $ownerRecord.ProcessId | Should -Be $ownerPid
+    $ownerRecord.Workload | Should -BeExactly $OwnerMode
+    $ownerRecord.RepositoryRoot | Should -BeExactly $fixture.Root
+    [long]$ownerRecord.ProcessStartTimeUtcTicks | Should -BeGreaterThan 0
+    (Get-AutoresearchFixtureHash -Path $fixture.RunLogPath) | Should -BeExactly $logHashBeforeContender
+    (Get-AutoresearchFixtureHash -Path $fixture.ResultsPath) | Should -BeExactly $resultsHashBeforeContender
+    @([System.IO.File]::ReadAllLines($fixture.TrainerWritesPath)).Count | Should -Be 1
+    $owner.HasExited | Should -BeFalse
+
+    [System.IO.File]::WriteAllText($ownerPaths.ReleasePath, 'release')
+    (Wait-AutoresearchLoopWorkerExit -Process $owner -Paths $ownerPaths) | Should -Be 0
+    $ownerOutput = Get-Content -LiteralPath $ownerPaths.StdOutPath -Raw
+    $ownerStatusMarker = if ($OwnerMode -eq 'RunLoop') { 'LOOP_RESULT=0' } else { 'RUNNOW_RESULT=0' }
+    $ownerOutput | Should -Match $ownerStatusMarker
+
+    $trainerWrites = @([System.IO.File]::ReadAllLines($fixture.TrainerWritesPath))
+    $trainerWrites.Count | Should -Be 1
+    $trainerWrites[0] | Should -Match '^owner\|'
+    $resultRows = [System.IO.File]::ReadAllLines($fixture.ResultsPath)
+    $resultRows.Count | Should -Be 3
+    ($resultRows[2] -split "`t")[0] | Should -BeExactly 'owner'
+    $runLogRecords = @([System.IO.File]::ReadAllLines($fixture.RunLogPath) | ForEach-Object { $_ | ConvertFrom-Json -ErrorAction Stop })
+    @($runLogRecords | Select-Object -ExpandProperty ownerId -Unique) | Should -Be @('owner')
+    $gitMutations = @(
+        if (Test-Path -LiteralPath $fixture.GitMutationsPath -PathType Leaf) {
+            [System.IO.File]::ReadAllLines($fixture.GitMutationsPath)
+        }
+    )
+    if ($OwnerMode -eq 'RunLoop') {
+        $gitMutations.Count | Should -Be 1
+    } else {
+        $gitMutations.Count | Should -Be 0
+    }
 }
 
 function script:Wait-AutoresearchLoopWorkerReady {
@@ -817,6 +1050,7 @@ function script:Wait-AutoresearchLoopWorkerReady {
     while ([DateTime]::UtcNow -lt $deadline) {
         if (Test-Path -LiteralPath $Paths.ReadyPath -PathType Leaf) { return }
         if ($Process.HasExited) {
+            Save-AutoresearchLoopWorkerOutput -Process $Process -Paths $Paths
             $stdout = if (Test-Path -LiteralPath $Paths.StdOutPath) { Get-Content -LiteralPath $Paths.StdOutPath -Raw } else { '' }
             $stderr = if (Test-Path -LiteralPath $Paths.StdErrPath) { Get-Content -LiteralPath $Paths.StdErrPath -Raw } else { '' }
             throw "Loop worker $($Paths.RunId) exited before reaching its barrier (exit $($Process.ExitCode)). stdout: $stdout stderr: $stderr"
@@ -836,6 +1070,8 @@ function script:Wait-AutoresearchLoopWorkerExit {
     if (-not $Process.WaitForExit($TimeoutMilliseconds)) {
         throw "Loop worker $($Paths.RunId) did not exit within $TimeoutMilliseconds milliseconds."
     }
+    Save-AutoresearchLoopWorkerOutput -Process $Process -Paths $Paths
+    $Process.Refresh()
     return $Process.ExitCode
 }
 
@@ -994,6 +1230,19 @@ function script:Assert-AiPoweredEditPromptReceived {
     $Capture.commandLineLength | Should -BeLessThan 32767
 }
 
+Describe 'Pester command scope' {
+    It 'resolves the required utility and security commands for tests and fixtures' {
+        foreach ($name in @('Get-FileHash', 'Get-Acl', 'Set-Acl')) {
+            (Get-Command -Name $name -ErrorAction Stop).Name | Should -Be $name
+        }
+
+        $fixturePath = Join-Path $TestDrive 'issue14-hash-fixture.txt'
+        Set-Content -LiteralPath $fixturePath -Value 'synthetic cmdlet-scope fixture' -Encoding ASCII
+
+        (Get-AutoresearchFixtureHash -Path $fixturePath) | Should -Match '^[A-Fa-f0-9]{64}$'
+    }
+}
+
 Describe 'Invoke-AiPoweredEdit prompt transport' {
     BeforeEach {
         $script:AiPoweredEditFixture = New-AiPoweredEditMockFixture 'ai-edit-prompt-transport'
@@ -1104,6 +1353,268 @@ Describe 'Invoke-AiPoweredEdit prompt transport' {
     }
 }
 
+Describe 'Invoke-AiPoweredEdit provider disclosure' {
+    BeforeEach {
+        $script:AiDisclosurePreviousState = Get-LaunchFixtureState
+        $script:AiDisclosurePreviousNoGui = $NoGui
+        $script:AiDisclosureFixture = New-AiPoweredEditMockFixture 'ai-edit-provider-disclosure'
+        $script:AiDisclosureSavedEnvironment = @{}
+        foreach ($name in @(
+            'PATH', 'TEMP', 'TMP',
+            'AUTORESEARCH_AI_EDIT_MOCK_SCRIPT',
+            'AUTORESEARCH_AI_EDIT_MOCK_CAPTURE',
+            'AUTORESEARCH_AI_EDIT_MOCK_MODE',
+            'AUTORESEARCH_AI_EDIT_MOCK_RESPONSE_FILE',
+            'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'AZURE_OPENAI_API_KEY',
+            'AI_PROVIDER', 'AI_POWERED_MODEL', 'AI_MODEL', 'OLLAMA_HOST',
+            'AZURE_OPENAI_ENDPOINT', 'AZURE_OPENAI_DEPLOYMENT'
+        )) {
+            $script:AiDisclosureSavedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        }
+
+        $env:PATH = $script:AiDisclosureFixture.Bin + ';' + $env:PATH
+        $env:TEMP = $script:AiDisclosureFixture.TempRoot
+        $env:TMP = $script:AiDisclosureFixture.TempRoot
+        $env:AUTORESEARCH_AI_EDIT_MOCK_SCRIPT = $script:AiDisclosureFixture.MockCliPath
+        $env:AUTORESEARCH_AI_EDIT_MOCK_CAPTURE = $script:AiDisclosureFixture.CapturePath
+        $env:AUTORESEARCH_AI_EDIT_MOCK_MODE = 'failure'
+        $env:AUTORESEARCH_AI_EDIT_MOCK_RESPONSE_FILE = $script:AiDisclosureFixture.ResponsePath
+        foreach ($name in @('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'AZURE_OPENAI_API_KEY')) {
+            [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+        }
+
+        $script:Provider = 'openai'
+        $script:ApiKey = $null
+        $script:ProviderApiKeyForAi = 'ISSUE05_SYNTHETIC_API_KEY'
+        $script:Model = 'issue-05-mock-model'
+        $script:OllamaHost = 'http://127.0.0.1:11434'
+        $script:NoGui = $true
+        $script:AiPromptDisclosureCapture = $null
+        $script:AiDisclosureApproval = $true
+        $script:AiDisclosurePresentationFails = $false
+        $script:AiDisclosureLogRecords = @()
+
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText(
+            (Join-Path $script:AiDisclosureFixture.RepoRoot 'program.md'),
+            'ISSUE05_PROGRAM_MARKER', $utf8
+        )
+        [System.IO.File]::WriteAllText(
+            (Join-Path $script:AiDisclosureFixture.RepoRoot 'train.py'),
+            "print('ISSUE05_TRAIN_MARKER')", $utf8
+        )
+        $results = 'commit' + [char]9 + 'val_bpb' + [char]9 + 'status' + [char]9 + 'description' + [char]10 +
+            'ISSUE05_RESULT_MARKER' + [char]9 + '0.123000' + [char]9 + 'keep' + [char]9 + 'synthetic run'
+        [System.IO.File]::WriteAllText((Join-Path $script:AiDisclosureFixture.RepoRoot 'results.tsv'), $results, $utf8)
+        [System.IO.File]::WriteAllText(
+            (Join-Path $script:AiDisclosureFixture.RepoRoot '.env'),
+            'OPENAI_API_KEY=ISSUE05_UNRELATED_SECRET_MARKER', $utf8
+        )
+        [System.IO.File]::WriteAllText(
+            (Join-Path $script:AiDisclosureFixture.RepoRoot 'unrelated.md'),
+            'ISSUE05_UNRELATED_FILE_MARKER', $utf8
+        )
+
+        Mock Show-AiPromptDisclosure {
+            if ($script:AiDisclosurePresentationFails) {
+                throw 'synthetic display failure ISSUE05_SYNTHETIC_API_KEY'
+            }
+            $script:AiPromptDisclosureCapture = $Disclosure
+            return [bool]$script:AiDisclosureApproval
+        }
+        Mock Write-Json {
+            $script:AiDisclosureLogRecords += [pscustomobject]@{
+                Level = $Level
+                Message = $Message
+                Extra = $Extra
+            }
+        }
+    }
+
+    AfterEach {
+        Set-LaunchFixtureState -State $script:AiDisclosurePreviousState
+        $script:NoGui = $script:AiDisclosurePreviousNoGui
+        foreach ($name in $script:AiDisclosureSavedEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $script:AiDisclosureSavedEnvironment[$name], 'Process')
+        }
+        if (Test-Path -LiteralPath $script:AiDisclosureFixture.Root) {
+            Remove-Item -LiteralPath $script:AiDisclosureFixture.Root -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'shows the same files and results excerpt as the captured payload without logging prompt or credential text' {
+        $edit = Invoke-AiPoweredEdit -RepoRootPath $script:AiDisclosureFixture.RepoRoot
+        $edit | Should -BeNullOrEmpty
+
+        $capture = Get-AiPoweredEditMockCapture -Fixture $script:AiDisclosureFixture
+        $expectedPrompt = Get-AiPoweredEditExpectedPrompt -Fixture $script:AiDisclosureFixture
+        Assert-AiPoweredEditPromptReceived -Capture $capture -ExpectedPrompt $expectedPrompt
+        $script:AiPromptDisclosureCapture.ProviderName | Should -BeExactly 'OpenAI'
+        $script:AiPromptDisclosureCapture.SourceFiles | Should -Be @('program.md', 'train.py')
+        $script:AiPromptDisclosureCapture.ResultsFile | Should -BeExactly 'results.tsv'
+        $script:AiPromptDisclosureCapture.ResultsExcerpt | Should -BeExactly (
+            'commit' + [char]9 + 'val_bpb' + [char]9 + 'status' + [char]9 + 'description' + [char]10 +
+            'ISSUE05_RESULT_MARKER' + [char]9 + '0.123000' + [char]9 + 'keep' + [char]9 + 'synthetic run'
+        )
+        $capture.prompt | Should -Match ([regex]::Escape($script:AiPromptDisclosureCapture.ResultsExcerpt))
+        $capture.prompt | Should -Match 'ISSUE05_PROGRAM_MARKER'
+        $capture.prompt | Should -Match 'ISSUE05_TRAIN_MARKER'
+        $capture.prompt | Should -Not -Match 'ISSUE05_UNRELATED_SECRET_MARKER|ISSUE05_UNRELATED_FILE_MARKER'
+        $capture.providerKeys.OPENAI_API_KEY | Should -BeExactly 'ISSUE05_SYNTHETIC_API_KEY'
+
+        $visibleSummary = @(
+            $script:AiPromptDisclosureCapture.ScopeText
+            $script:AiPromptDisclosureCapture.SourceFiles
+            $script:AiPromptDisclosureCapture.ResultsFile
+            $script:AiPromptDisclosureCapture.ResultsExcerpt
+        ) -join "`n"
+        $visibleSummary | Should -Match 'OpenAI'
+        $visibleSummary | Should -Match 'ISSUE05_RESULT_MARKER'
+        $visibleSummary | Should -Not -Match 'ISSUE05_TRAIN_MARKER|ISSUE05_SYNTHETIC_API_KEY|ISSUE05_UNRELATED_SECRET_MARKER'
+        $script:AiPromptDisclosureCapture.PSObject.Properties['PromptText'] | Should -BeNullOrEmpty
+
+        $logText = $script:AiDisclosureLogRecords | ConvertTo-Json -Depth 8
+        $logText | Should -Not -Match ([regex]::Escape($capture.prompt))
+        $logText | Should -Not -Match 'ISSUE05_SYNTHETIC_API_KEY|ISSUE05_UNRELATED_SECRET_MARKER'
+        Should -Invoke Show-AiPromptDisclosure -Times 1 -Exactly -Scope It
+    }
+
+    It 'cancels before the mock provider call and leaves prompt inputs byte-identical' {
+        $script:AiDisclosureApproval = $false
+        $paths = @(
+            (Join-Path $script:AiDisclosureFixture.RepoRoot 'program.md'),
+            (Join-Path $script:AiDisclosureFixture.RepoRoot 'train.py'),
+            (Join-Path $script:AiDisclosureFixture.RepoRoot 'results.tsv')
+        )
+        $before = @{}
+        foreach ($path in $paths) {
+            $before[$path] = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path))
+        }
+
+        $result = Invoke-AiPoweredEdit -RepoRootPath $script:AiDisclosureFixture.RepoRoot
+
+        $result.DisclosureCancelled | Should -BeTrue
+        Test-Path -LiteralPath $script:AiDisclosureFixture.CapturePath | Should -BeFalse
+        foreach ($path in $paths) {
+            [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path)) | Should -BeExactly $before[$path]
+        }
+        @(Get-ChildItem -LiteralPath $script:AiDisclosureFixture.TempRoot -File).Count | Should -Be 0
+        $logText = $script:AiDisclosureLogRecords | ConvertTo-Json -Depth 8
+        $logText | Should -Not -Match 'ISSUE05_PROGRAM_MARKER|ISSUE05_TRAIN_MARKER|ISSUE05_SYNTHETIC_API_KEY'
+        Should -Invoke Show-AiPromptDisclosure -Times 1 -Exactly -Scope It
+    }
+
+    It 'fails closed with a safe tagged error when the provider preview cannot be presented' {
+        $script:AiDisclosurePresentationFails = $true
+        $paths = @(
+            (Join-Path $script:AiDisclosureFixture.RepoRoot 'program.md'),
+            (Join-Path $script:AiDisclosureFixture.RepoRoot 'train.py'),
+            (Join-Path $script:AiDisclosureFixture.RepoRoot 'results.tsv')
+        )
+        $before = @{}
+        foreach ($path in $paths) {
+            $before[$path] = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path))
+        }
+
+        $failure = $null
+        try {
+            Invoke-AiPoweredEdit -RepoRootPath $script:AiDisclosureFixture.RepoRoot | Out-Null
+        } catch {
+            $failure = $_.Exception
+        }
+
+        $failure | Should -Not -BeNullOrEmpty
+        $failure.Message | Should -Match 'Could not show the provider data preview'
+        $failure.Message | Should -Not -Match 'synthetic display failure|ISSUE05_SYNTHETIC_API_KEY'
+        $failure.Data.Contains('AutoresearchAiPromptDisclosureFailure') | Should -BeTrue
+        Test-Path -LiteralPath $script:AiDisclosureFixture.CapturePath | Should -BeFalse
+        foreach ($path in $paths) {
+            [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path)) | Should -BeExactly $before[$path]
+        }
+        @(Get-ChildItem -LiteralPath $script:AiDisclosureFixture.TempRoot -File).Count | Should -Be 0
+        $logText = $script:AiDisclosureLogRecords | ConvertTo-Json -Depth 8
+        $logText | Should -Match 'retry from an interactive GUI or console'
+        $logText | Should -Not -Match 'ISSUE05_PROGRAM_MARKER|ISSUE05_TRAIN_MARKER|ISSUE05_SYNTHETIC_API_KEY'
+    }
+
+    It 'fails closed before provider approval when the prompt summary cannot be prepared' {
+        Mock New-AiPoweredEditPromptData { throw 'synthetic prompt preparation failure ISSUE05_SYNTHETIC_API_KEY' }
+        $programPath = Join-Path $script:AiDisclosureFixture.RepoRoot 'program.md'
+        $trainPath = Join-Path $script:AiDisclosureFixture.RepoRoot 'train.py'
+        $resultsPath = Join-Path $script:AiDisclosureFixture.RepoRoot 'results.tsv'
+        $before = @{}
+        foreach ($path in @($programPath, $trainPath, $resultsPath)) {
+            $before[$path] = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path))
+        }
+
+        $failure = $null
+        try {
+            Invoke-AiPoweredEdit -RepoRootPath $script:AiDisclosureFixture.RepoRoot | Out-Null
+        } catch {
+            $failure = $_.Exception
+        }
+
+        $failure | Should -Not -BeNullOrEmpty
+        $failure.Message | Should -Match 'Could not prepare the provider data preview'
+        $failure.Message | Should -Not -Match 'synthetic prompt preparation failure|ISSUE05_SYNTHETIC_API_KEY'
+        $failure.Data.Contains('AutoresearchAiPromptDisclosureFailure') | Should -BeTrue
+        Test-Path -LiteralPath $script:AiDisclosureFixture.CapturePath | Should -BeFalse
+        foreach ($path in @($programPath, $trainPath, $resultsPath)) {
+            [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path)) | Should -BeExactly $before[$path]
+        }
+        $logText = $script:AiDisclosureLogRecords | ConvertTo-Json -Depth 8
+        $logText | Should -Match 'Verify that program.md, train.py, and the results file are readable'
+        $logText | Should -Not -Match 'ISSUE05_PROGRAM_MARKER|ISSUE05_TRAIN_MARKER|ISSUE05_SYNTHETIC_API_KEY'
+        Should -Invoke New-AiPoweredEditPromptData -Times 1 -Exactly -Scope It
+        Should -Invoke Show-AiPromptDisclosure -Times 0 -Exactly -Scope It
+    }
+
+    It 'classifies Ollama destinations accurately and keeps its disclosure accessible' {
+        $localScope = Get-AiPromptProviderScope -ProviderName ollama -OllamaHost 'http://127.0.0.1:11434'
+        $localScope.RequiresApproval | Should -BeFalse
+        $localScope.IsLocal | Should -BeTrue
+        $localScope.ScopeText | Should -Match 'loopback endpoint on this device'
+        $localScope.ScopeText | Should -Match 'makes no claim'
+        $localScope.ScopeText | Should -Not -Match 'Ollama retains data|Ollama never stores data'
+
+        $remoteScope = Get-AiPromptProviderScope -ProviderName ollama `
+            -OllamaHost 'https://user:ISSUE05_SYNTHETIC_API_KEY@ollama.example:11434/api?token=ISSUE05_SYNTHETIC_API_KEY'
+        $remoteScope.RequiresApproval | Should -BeTrue
+        $remoteScope.IsLocal | Should -BeFalse
+        $remoteScope.ScopeText | Should -Match 'https://ollama.example:11434'
+        $remoteScope.ScopeText | Should -Not -Match 'user|ISSUE05_SYNTHETIC_API_KEY|/api|\?token'
+        $remoteScope.ScopeText | Should -Match 'makes no claim about data retention'
+
+        $sourceText = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\scripts\launch.ps1') -Raw
+        $sourceText | Should -Match 'AutomationProperties.Name="Review provider request before sending"'
+        $sourceText | Should -Match 'AutomationProperties.LabeledBy="\{Binding ElementName=LblResults\}"'
+        $sourceText | Should -Match 'AutomationProperties.Name="Cancel provider request"'
+        $sourceText | Should -Match 'AutomationProperties.Name="Send reviewed provider request"'
+    }
+
+    It 'renders the remote preview in interactive CLI mode and requires the explicit SEND response' {
+        if ([Console]::IsInputRedirected) {
+            Set-ItResult -Skipped -Because 'the CLI confirmation path requires a TTY; it was verified in the focused interactive run'
+            return
+        }
+        $promptData = New-AiPoweredEditPromptData -RepoRootPath $script:AiDisclosureFixture.RepoRoot
+        $disclosure = New-AiPromptDisclosure -PromptData $promptData -ProviderName openai
+        $script:AiPromptDisclosureConsoleOutput = @()
+        Mock Write-Host { $script:AiPromptDisclosureConsoleOutput += @($Object) }
+        Mock Read-Host { 'SEND' }
+
+        Show-AiPromptDisclosureConsole -Disclosure $disclosure | Should -BeTrue
+        $consoleText = $script:AiPromptDisclosureConsoleOutput -join "`n"
+        $consoleText | Should -Match 'OpenAI'
+        $consoleText | Should -Match 'program.md'
+        $consoleText | Should -Match 'train.py'
+        $consoleText | Should -Match 'results.tsv'
+        $consoleText | Should -Match 'ISSUE05_RESULT_MARKER'
+        $consoleText | Should -Not -Match 'ISSUE05_SYNTHETIC_API_KEY|ISSUE05_UNRELATED_SECRET_MARKER'
+        Should -Invoke Read-Host -Times 1 -Exactly -Scope It
+    }
+}
+
 Describe 'Provider credential scope and generated-code review' {
     BeforeEach {
         $script:ProviderScopePreviousState = Get-LaunchFixtureState
@@ -1116,6 +1627,7 @@ Describe 'Provider credential scope and generated-code review' {
             'AUTORESEARCH_AI_EDIT_MOCK_MODE',
             'AUTORESEARCH_AI_EDIT_MOCK_RESPONSE_FILE',
             'AUTORESEARCH_PROVIDER_PROBE_PATH',
+            'AUTORESEARCH_TEST_SYNTHETIC_SECRET',
             'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'AZURE_OPENAI_API_KEY',
             'AI_PROVIDER', 'AI_MODEL', 'AI_POWERED_MODEL', 'OLLAMA_HOST',
             'AZURE_OPENAI_ENDPOINT', 'AZURE_OPENAI_DEPLOYMENT'
@@ -1150,6 +1662,7 @@ Describe 'Provider credential scope and generated-code review' {
         $script:SchedulerPolicy = 'Interactive'
         $script:ProviderScopeLogRecords = @()
         $script:ProviderScopeGitFixture = $null
+        Mock Show-AiPromptDisclosure { return $true }
     }
 
     AfterEach {
@@ -1230,108 +1743,61 @@ Describe 'Provider credential scope and generated-code review' {
             Should -Be 0
     }
 
-    It 'runs a harmless generated-code probe in a fake uv child with no provider keys' {
+    It 'builds an offline training child with an allowlisted environment and no ambient credentials' {
         $sentinel = 'ISSUE06_FAKE_PROVIDER_SENTINEL'
         $script:Provider = 'openai'
         $script:Model = 'issue-06-openai-model'
         $script:ApiKey = $null
         $script:SchedulerPolicy = 'Interactive'
-        $script:ProviderScopeProbePath = Join-Path $script:ProviderScopeFixture.Root 'probe-output.json'
-        $script:ProviderProbePythonPath = (Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-        $env:AUTORESEARCH_PROVIDER_PROBE_PATH = $script:ProviderScopeProbePath
         foreach ($name in @('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'AZURE_OPENAI_API_KEY')) {
             [Environment]::SetEnvironmentVariable($name, $sentinel, 'Process')
         }
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures\\provider-credential-probe.py') -Destination $script:ProviderScopeFixture.ResponsePath
-        Set-Content -LiteralPath (Join-Path $script:ProviderScopeFixture.RepoRoot 'program.md') -Value 'local provider mock' -Encoding UTF8
-        Set-Content -LiteralPath (Join-Path $script:ProviderScopeFixture.RepoRoot 'train.py') -Value "print('baseline')" -Encoding UTF8
-        $tab = [char]9
-        $newline = [Environment]::NewLine
-        $results = 'commit' + $tab + 'val_bpb' + $tab + 'memory_gb' + $tab + 'status' + $tab + 'description' + $newline +
-            'base' + $tab + '0.2' + $tab + '1.0' + $tab + 'keep' + $tab + 'baseline' + $newline
-        [System.IO.File]::WriteAllText((Join-Path $script:ProviderScopeFixture.RepoRoot 'results.tsv'), $results)
+        [Environment]::SetEnvironmentVariable('AUTORESEARCH_TEST_SYNTHETIC_SECRET', $sentinel, 'Process')
+        $repoRoot = $script:ProviderScopeFixture.RepoRoot
+        $worktree = Join-Path $repoRoot 'iteration-worktree'
+        $cacheRoot = Join-Path $script:ProviderScopeFixture.Root 'declared-cache'
+        $venvPath = Join-Path $script:ProviderScopeFixture.Root 'fixture-venv'
+        $pythonHome = Join-Path $script:ProviderScopeFixture.Root 'fixture-python'
+        New-Item -ItemType Directory -Path $worktree,$cacheRoot,$venvPath,$pythonHome -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $venvPath 'Scripts') -Force | Out-Null
+        $uvPath = Join-Path $script:ProviderScopeFixture.Bin 'uv.exe'
+        [System.IO.File]::WriteAllText($uvPath, 'test executable placeholder')
 
-        $savedTemp = $env:TEMP
-        $savedTmp = $env:TMP
-        try {
-            $env:TEMP = $env:USERPROFILE
-            $env:TMP = $env:USERPROFILE
-            $gitFixture = New-AutoresearchGitFixture -Name 'cred-child'
-        } finally {
-            $env:TEMP = $savedTemp
-            $env:TMP = $savedTmp
+        $script:ProviderTrainingEnvironment = $null
+        $script:ProviderTrainingArguments = @()
+        $session = [pscustomobject]@{
+            Active = $true
+            Sid = 'S-1-15-2-1234567890-1234567890-1234567890-1234567890-1234567890-1234567890-1234567890'
+            VenvPath = $venvPath
+            PythonHome = $pythonHome
+            CacheRoot = $cacheRoot
         }
-        $script:ProviderScopeGitFixture = $gitFixture
-        Mock Write-Json {
-            $script:ProviderScopeLogRecords += [pscustomobject]@{ Level = $Level; Message = $Message; Extra = $Extra }
-        }
-        Mock Assert-AutoresearchGeneratedCodeReviewAvailable {}
-        Mock Confirm-AutoresearchGeneratedCode { return $true }
-        Mock Start-Process {
-            param(
-                [string]$FilePath,
-                [string[]]$ArgumentList,
-                [string]$WorkingDirectory,
-                [switch]$NoNewWindow,
-                [switch]$PassThru,
-                [string]$RedirectStandardOutput,
-                [string]$RedirectStandardError
-            )
-            if ($FilePath -cne 'uv' -or (($ArgumentList -join ' ') -cne 'run train.py')) {
-                throw 'The iteration requested an unexpected child process.'
+        Mock Invoke-AutoresearchAppContainerAcl { }
+        Mock Start-AutoresearchAppContainerProcess {
+            $script:ProviderTrainingEnvironment = $Environment
+            $script:ProviderTrainingArguments = @($Arguments)
+            return [pscustomobject]@{
+                Process = [pscustomobject]@{ Id = 12345 }
+                JobHandle = [IntPtr]::Zero
             }
-            $script:ProviderFakeUvCalls++
-            $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-            $startInfo.FileName = $script:ProviderProbePythonPath
-            $startInfo.Arguments = 'train.py'
-            $startInfo.WorkingDirectory = $WorkingDirectory
-            $startInfo.UseShellExecute = $false
-            $startInfo.RedirectStandardOutput = $true
-            $startInfo.RedirectStandardError = $true
-            $child = New-Object System.Diagnostics.Process
-            $child.StartInfo = $startInfo
-            [void]$child.Start()
-            $stdout = $child.StandardOutput.ReadToEnd()
-            $stderr = $child.StandardError.ReadToEnd()
-            if (-not $child.WaitForExit(30000)) {
-                $child.Kill()
-                throw 'The harmless generated-code probe timed out.'
-            }
-            $script:ProviderFakeUvExitCode = $child.ExitCode
-            [System.IO.File]::WriteAllText($RedirectStandardOutput, $stdout)
-            [System.IO.File]::WriteAllText($RedirectStandardError, $stderr)
-            $process = [pscustomobject]@{ Id = $child.Id; ExitCode = $child.ExitCode }
-            $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
-                param([int]$Milliseconds = -1)
-                return $true
-            }
-            return $process
         }
 
-        Set-WorkloadEnvironment
-        $script:ProviderFakeUvCalls = 0
-        $result = Invoke-AutoresearchIteration -RepoRootPath $gitFixture.Root -ResultsPath $gitFixture.ResultsPath -PerRunTimeoutMin 1
+        $child = Start-AutoresearchTrainingChild -Session $session -WorktreePath $worktree `
+            -CheckpointRoot (Join-Path $worktree 'artifacts\checkpoints') `
+            -StdoutPath (Join-Path $worktree 'run.log') -StderrPath (Join-Path $worktree 'run.err.log')
 
-        $result.Commit | Should -Match '^[0-9a-f]{7}$'
-        $script:ProviderFakeUvCalls | Should -Be 1
-        $script:ProviderFakeUvExitCode | Should -Be 0
-        Test-Path -LiteralPath $script:ProviderScopeProbePath -PathType Leaf | Should -BeTrue
-        $probe = Get-Content -LiteralPath $script:ProviderScopeProbePath -Raw | ConvertFrom-Json
-        @($probe.provider_key_names_present).Count | Should -Be 0
-        $capture = Get-AiPoweredEditMockCapture -Fixture $script:ProviderScopeFixture
-        ($capture.providerKeys.OPENAI_API_KEY -ceq $sentinel) | Should -BeTrue
-        @(@('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'AZURE_OPENAI_API_KEY') | Where-Object {
-            -not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($_, 'Process'))
-        }).Count | Should -Be 0
-
-        $logJson = ConvertTo-Json -InputObject @($script:ProviderScopeLogRecords) -Depth 10
-        $logJson.Contains($sentinel) | Should -BeFalse
-        $taskState = Get-RedactedTaskLaunchState -State @{
-            commandLine = ('powershell -File launch.ps1 -ApiKey {0} -SchedulerPolicy Interactive' -f $sentinel)
-            provider = 'openai'
-        }
-        $taskStateJson = ConvertTo-Json -InputObject $taskState -Depth 10
-        $taskStateJson.Contains($sentinel) | Should -BeFalse
+        $child.Process.Id | Should -Be 12345
+        $script:ProviderTrainingArguments | Should -Be @('run','--offline','--no-sync','train.py','--checkpoint-root',(Join-Path $worktree 'artifacts\checkpoints'))
+        $script:ProviderTrainingEnvironment.USERPROFILE | Should -BeExactly $worktree
+        $script:ProviderTrainingEnvironment.LOCALAPPDATA | Should -BeExactly $cacheRoot
+        $script:ProviderTrainingEnvironment.AUTORESEARCH_CACHE_DIR | Should -BeExactly $cacheRoot
+        $script:ProviderTrainingEnvironment.UV_OFFLINE | Should -BeExactly '1'
+        $script:ProviderTrainingEnvironment.UV_NO_SYNC | Should -BeExactly '1'
+        $script:ProviderTrainingEnvironment.Contains('OPENAI_API_KEY') | Should -BeFalse
+        $script:ProviderTrainingEnvironment.Contains('ANTHROPIC_API_KEY') | Should -BeFalse
+        $script:ProviderTrainingEnvironment.Contains('AZURE_OPENAI_API_KEY') | Should -BeFalse
+        $script:ProviderTrainingEnvironment.Contains('AUTORESEARCH_TEST_SYNTHETIC_SECRET') | Should -BeFalse
+        (ConvertTo-Json -InputObject $script:ProviderTrainingEnvironment -Depth 5).Contains($sentinel) | Should -BeFalse
     }
 
     It 'fails closed before model execution for IdleOnly and Unattended policies' {
@@ -1356,6 +1822,144 @@ Describe 'Provider credential scope and generated-code review' {
 
         Mock Read-Host { return 'no' }
         (Confirm-AutoresearchGeneratedCode -TrainPath 'C:\temp\train.py') | Should -BeFalse
+    }
+}
+
+Describe 'Autoresearch checkpoint recovery' {
+    It 'promotes staged run directories without replacing existing recovery data' {
+        $root = Join-Path $TestDrive ('checkpoint-promotion-' + [guid]::NewGuid().ToString('N'))
+        $worktree = Join-Path $root 'worktree'
+        $source = Join-Path $root 'source'
+        $staging = Join-Path $worktree 'artifacts\checkpoints'
+        $destination = Join-Path $source 'artifacts\checkpoints'
+        New-Item -ItemType Directory -Path $staging,$destination -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $staging 'run-new-candidate') -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $staging 'run-new-candidate\metadata.json'), '{"candidate":true}')
+        New-Item -ItemType Directory -Path (Join-Path $destination 'run-prior-user-data') -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $destination 'run-prior-user-data\keep.txt'), 'preserve')
+
+        (Move-AutoresearchIterationCheckpoints -WorktreePath $worktree -RepositoryRootPath $source) | Should -Be 1
+        Test-Path -LiteralPath (Join-Path $destination 'run-new-candidate\metadata.json') -PathType Leaf | Should -BeTrue
+        [System.IO.File]::ReadAllText((Join-Path $destination 'run-prior-user-data\keep.txt')) | Should -BeExactly 'preserve'
+        Test-Path -LiteralPath (Join-Path $staging 'run-new-candidate') | Should -BeFalse
+    }
+
+    It 'retains both staged and existing data when a run identifier collides' {
+        $root = Join-Path $TestDrive ('checkpoint-collision-' + [guid]::NewGuid().ToString('N'))
+        $worktree = Join-Path $root 'worktree'
+        $source = Join-Path $root 'source'
+        $staging = Join-Path $worktree 'artifacts\checkpoints'
+        $destination = Join-Path $source 'artifacts\checkpoints'
+        New-Item -ItemType Directory -Path (Join-Path $staging 'run-collision'),(Join-Path $destination 'run-collision') -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $staging 'run-collision\staged.txt'), 'staged recovery')
+        [System.IO.File]::WriteAllText((Join-Path $destination 'run-collision\existing.txt'), 'existing recovery')
+
+        { Move-AutoresearchIterationCheckpoints -WorktreePath $worktree -RepositoryRootPath $source } |
+            Should -Throw '*would overwrite existing recovery data*'
+        [System.IO.File]::ReadAllText((Join-Path $staging 'run-collision\staged.txt')) | Should -BeExactly 'staged recovery'
+        [System.IO.File]::ReadAllText((Join-Path $destination 'run-collision\existing.txt')) | Should -BeExactly 'existing recovery'
+    }
+}
+
+Describe 'Autoresearch AppContainer isolation contract' {
+    It 'compiles the native launch and process-job helpers without starting a child' {
+        Initialize-AutoresearchAppContainerNative
+        $nativeType = 'Autoresearch.AppContainerNative' -as [type]
+        $nativeType | Should -Not -BeNullOrEmpty
+        $nativeType.GetMethod('CreateProfile') | Should -Not -BeNullOrEmpty
+        $nativeType.GetMethod('Start') | Should -Not -BeNullOrEmpty
+        $nativeType.GetMethod('TerminateAndWaitForJob') | Should -Not -BeNullOrEmpty
+    }
+
+    $script:RunDisposableIsolationProbe = ([Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) -and
+        ($env:AUTORESEARCH_DISPOSABLE_WINDOWS_TESTS -ceq 'I_ACKNOWLEDGE_DISPOSABLE_WINDOWS_VM')
+
+    It 'denies undeclared files, loopback, and synthetic host credentials in an AppContainer child' -Skip:(-not $script:RunDisposableIsolationProbe) {
+        $testRoot = Join-Path $TestDrive ('appcontainer-capability-probe-' + [guid]::NewGuid().ToString('N'))
+        $worktree = Join-Path $testRoot 'worktree'
+        $outside = Join-Path $testRoot 'outside'
+        New-Item -ItemType Directory -Path $worktree,$outside -Force | Out-Null
+        $outsideReadPath = Join-Path $outside 'read-sentinel.txt'
+        $outsideWritePath = Join-Path $outside 'write-sentinel.txt'
+        [System.IO.File]::WriteAllText($outsideReadPath, 'harmless outside sentinel')
+        $probePath = Join-Path $worktree 'capability-probe.py'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures\autoresearch-isolation-capability-probe.py') `
+            -Destination $probePath -ErrorAction Stop
+
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $session = $null
+        $child = $null
+        $worktreeAclGranted = $false
+        $previousSyntheticSecret = [Environment]::GetEnvironmentVariable('AUTORESEARCH_TEST_SYNTHETIC_SECRET', 'Process')
+        try {
+            $listener.Start()
+            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+            [Environment]::SetEnvironmentVariable(
+                'AUTORESEARCH_TEST_SYNTHETIC_SECRET', 'TEST_ONLY_SYNTHETIC_NOT_A_CREDENTIAL', 'Process'
+            )
+
+            $session = Initialize-AutoresearchIsolationSession -RepoRootPath $script:RepoRoot
+            Invoke-AutoresearchAppContainerAcl -Action Grant -Path $worktree -Sid $session.Sid -Rights M
+            $worktreeAclGranted = $true
+            $environment = Get-AutoresearchTrainingEnvironment -Session $session -WorktreePath $worktree `
+                -SandboxRuntimePath (Join-Path $worktree '.autoresearch-sandbox')
+            $resultPath = Join-Path $worktree 'probe-result.json'
+            $environment.AUTORESEARCH_PROBE_OUTSIDE_READ = $outsideReadPath
+            $environment.AUTORESEARCH_PROBE_OUTSIDE_WRITE = $outsideWritePath
+            $environment.AUTORESEARCH_PROBE_WORKTREE_WRITE = (Join-Path $worktree 'approved-marker.txt')
+            $environment.AUTORESEARCH_PROBE_RESULT = $resultPath
+            $environment.AUTORESEARCH_PROBE_LOOPBACK_PORT = [string]$port
+
+            $started = Start-AutoresearchAppContainerProcess -Session $session `
+                -ExecutablePath (Join-Path $session.VenvPath 'Scripts\python.exe') `
+                -Arguments @($probePath) -WorkingDirectory $worktree -Environment $environment `
+                -StdoutPath (Join-Path $worktree 'probe.stdout.log') -StderrPath (Join-Path $worktree 'probe.stderr.log')
+            $child = [pscustomobject]@{
+                Process = $started.Process
+                JobHandle = $started.JobHandle
+                Session = $session
+                WorktreePath = $worktree
+                WorktreeAclGranted = $true
+                Completed = $false
+            }
+            $child.Process.WaitForExit(15000) | Should -BeTrue
+            $child.Process.ExitCode | Should -Be 0
+            $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json -ErrorAction Stop
+            $result.worktree_write | Should -BeTrue
+            $result.outside_read | Should -BeFalse
+            $result.outside_write | Should -BeFalse
+            $result.provider_credential_present | Should -BeFalse
+            $result.synthetic_secret_present | Should -BeFalse
+            $result.loopback_connected | Should -BeFalse
+            Test-Path -LiteralPath $outsideWritePath | Should -BeFalse
+        } finally {
+            $cleanupErrors = @()
+            if ($child) {
+                try { Complete-AutoresearchTrainingChild -Child $child }
+                catch { $cleanupErrors += 'training job or worktree access rule' }
+                $worktreeAclGranted = [bool]$child.WorktreeAclGranted
+            }
+            if ($worktreeAclGranted -and $session) {
+                try {
+                    Invoke-AutoresearchAppContainerAcl -Action Remove -Path $worktree -Sid $session.Sid
+                    $worktreeAclGranted = $false
+                } catch { $cleanupErrors += 'probe worktree access rule' }
+            }
+            if ($session) {
+                try { Remove-AutoresearchIsolationSession -Session $session }
+                catch { $cleanupErrors += 'temporary training isolation session' }
+            }
+            try { $listener.Stop() } catch { }
+            [Environment]::SetEnvironmentVariable(
+                'AUTORESEARCH_TEST_SYNTHETIC_SECRET', $previousSyntheticSecret, 'Process'
+            )
+            if (Test-Path -LiteralPath $outsideWritePath) {
+                Remove-Item -LiteralPath $outsideWritePath -Force -ErrorAction SilentlyContinue
+            }
+            if ($cleanupErrors.Count -gt 0) {
+                throw "Capability probe cleanup could not remove $($cleanupErrors -join ', ')."
+            }
+        }
     }
 }
 
@@ -1514,6 +2118,7 @@ Describe 'Autoresearch experiment worktree transaction' {
         $script:FakeTrainContent = "print('experiment')"
         $script:FakeEditRoots = @()
         $script:FakeTrainingRoots = @()
+        $script:FakeDisclosureCancelled = $false
         $script:AutoresearchGitFault = $null
         $script:AutoresearchGitFaultOutput = 'mock failure detail api_key=TEST_ONLY_SECRET'
         $script:AutoresearchGitCalls = @()
@@ -1525,6 +2130,10 @@ Describe 'Autoresearch experiment worktree transaction' {
         $script:FakeTrainingProcess = $null
         $script:FakeTrainingTrackedProcesses = @()
         $script:FakeTreeStopCalls = 0
+        $script:AutoresearchIsolationSession = [pscustomobject]@{ Active = $true; ProfileName = 'pester-fake-isolation' }
+        $script:AutoresearchIsolationPoisoned = $false
+        Mock Initialize-AutoresearchIsolationSession { return $script:AutoresearchIsolationSession }
+        Mock Remove-AutoresearchIsolationSession { }
 
         Mock Write-Json {
             $script:AutoresearchLogRecords += [pscustomobject]@{
@@ -1567,6 +2176,9 @@ Describe 'Autoresearch experiment worktree transaction' {
 
         Mock Invoke-AiPoweredEdit {
             $script:FakeEditRoots += $RepoRootPath
+            if ($script:FakeDisclosureCancelled) {
+                return @{ DisclosureCancelled = $true }
+            }
             return @{ NewContent = $script:FakeTrainContent; Description = 'fixture experiment' }
         }
 
@@ -1574,24 +2186,22 @@ Describe 'Autoresearch experiment worktree transaction' {
         Mock Confirm-AutoresearchGeneratedCode { return $true }
         Mock Invoke-CheckpointRetention { return 0 }
 
-        Mock Start-Process {
+        Mock Start-AutoresearchTrainingChild {
             param(
-                [string]$FilePath,
-                [string[]]$ArgumentList,
-                [string]$WorkingDirectory,
-                [switch]$NoNewWindow,
-                [switch]$PassThru,
-                [string]$RedirectStandardOutput,
-                [string]$RedirectStandardError
+                [psobject]$Session,
+                [string]$WorktreePath,
+                [string]$CheckpointRoot,
+                [string]$StdoutPath,
+                [string]$StderrPath
             )
-            $script:FakeTrainingRoots += $WorkingDirectory
+            $script:FakeTrainingRoots += $WorktreePath
             if ($script:FakeTrainingProcessMode -eq 'timeout') {
-                [System.IO.File]::WriteAllText($RedirectStandardOutput, "val_bpb: $script:FakeTrainingScore`n")
-                [System.IO.File]::WriteAllText($RedirectStandardError, 'peak_vram_mb: 1024' + [Environment]::NewLine)
+                [System.IO.File]::WriteAllText($StdoutPath, "val_bpb: $script:FakeTrainingScore`n")
+                [System.IO.File]::WriteAllText($StderrPath, 'peak_vram_mb: 1024' + [Environment]::NewLine)
                 $script:FakeTrainingTimeoutPid = [System.Diagnostics.Process]::GetCurrentProcess().Id
-                return [System.Diagnostics.Process]::GetCurrentProcess()
+                $process = [System.Diagnostics.Process]::GetCurrentProcess()
             }
-            if ($script:FakeTrainingProcessMode -in @('tree', 'short')) {
+            elseif ($script:FakeTrainingProcessMode -in @('tree', 'short')) {
                 $role = if ($script:FakeTrainingProcessMode -ceq 'short') { 'short' } else { 'root' }
                 $score = if ($role -ceq 'short') { '0.25' } else { '0.123456' }
                 $quotedScript = '"' + $script:FakeTrainingTreeScriptPath + '"'
@@ -1601,8 +2211,8 @@ Describe 'Autoresearch experiment worktree transaction' {
                 $startInfo.FileName = $script:FakeTrainingRuntimePath
                 $startInfo.Arguments = '-NoProfile -ExecutionPolicy Bypass -File ' + $quotedScript +
                     ' -Role ' + $role + ' -MarkerPath ' + $quotedMarker + ' -RuntimePath ' + $quotedRuntime +
-                    ' -OutputPath "' + $RedirectStandardOutput + '" -ErrorPath "' + $RedirectStandardError + '" -Score ' + $score
-                $startInfo.WorkingDirectory = $WorkingDirectory
+                    ' -OutputPath "' + $StdoutPath + '" -ErrorPath "' + $StderrPath + '" -Score ' + $score
+                $startInfo.WorkingDirectory = $WorktreePath
                 $startInfo.UseShellExecute = $false
                 $process = New-Object System.Diagnostics.Process
                 $process.StartInfo = $startInfo
@@ -1625,20 +2235,29 @@ Describe 'Autoresearch experiment worktree transaction' {
                         $script:FakeTrainingTrackedProcesses += [System.Diagnostics.Process]::GetProcessById([int]$parts[1])
                     }
                 }
-                return $process
             }
-            [System.IO.File]::WriteAllText(
-                $RedirectStandardOutput,
-                "val_bpb: $script:FakeTrainingScore`npeak_vram_mb: 1024`n"
-            )
-            $processExitCode = if ($script:FakeTrainingProcessMode -eq 'nonzero') { 23 } else { 0 }
-            $process = [pscustomobject]@{ Id = 9001; ExitCode = $processExitCode }
-            $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
-                param([int]$Milliseconds = -1)
-                return $true
+            else {
+                [System.IO.File]::WriteAllText(
+                    $StdoutPath,
+                    "val_bpb: $script:FakeTrainingScore`npeak_vram_mb: 1024`n"
+                )
+                $processExitCode = if ($script:FakeTrainingProcessMode -eq 'nonzero') { 23 } else { 0 }
+                $process = [pscustomobject]@{ Id = 9001; ExitCode = $processExitCode }
+                $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+                    param([int]$Milliseconds = -1)
+                    return $true
+                }
             }
-            return $process
+            return [pscustomobject]@{
+                Process = $process
+                JobHandle = [IntPtr]::Zero
+                Session = $Session
+                WorktreePath = $WorktreePath
+                WorktreeAclGranted = $false
+                Completed = $false
+            }
         }
+        Mock Complete-AutoresearchTrainingChild { }
     }
 
     It 'terminates and verifies a timed-out parent-child tree before finalizing one result row' -Tag 'Issue09' {
@@ -1649,6 +2268,7 @@ Describe 'Autoresearch experiment worktree transaction' {
         $script:FakeTrainingTreeMarkerPath = Join-Path $fixture.Container 'fake-training-tree-pids.txt'
 
         $trackedProcesses = @()
+        $result = $null
         try {
             $result = Invoke-AutoresearchIteration -RepoRootPath $fixture.Root `
                 -ResultsPath $fixture.ResultsPath -PerRunTimeoutMin 0
@@ -1699,6 +2319,135 @@ Describe 'Autoresearch experiment worktree transaction' {
                 & git -C $fixture.Root worktree remove --force $result.WorktreePath 2>&1 | Out-Null
             }
         }
+    }
+
+    It 'uses mocked process-tree cleanup after a training timeout' -Tag 'Issue10' {
+        $fixture = New-AutoresearchGitFixture -Name 'timeout-mock'
+        $script:FakeTreeStopCalls = 0
+        $script:FakeTrainingProcess = $null
+        $script:FakeTrainingProcessExited = $false
+
+        Mock Start-AutoresearchTrainingChild {
+            param($Session, $WorktreePath, $CheckpointRoot, $StdoutPath, $StderrPath)
+            $sleepScriptPath = Join-Path $TestDrive 'mock-timeout-training.ps1'
+            [System.IO.File]::WriteAllText($sleepScriptPath, 'Start-Sleep -Seconds 60')
+            [System.IO.File]::WriteAllText($StdoutPath, "val_bpb: 0.25`n")
+            [System.IO.File]::WriteAllText($StderrPath, "peak_vram_mb: 1024`n")
+            $runtimeName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+            $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $startInfo.FileName = Join-Path $PSHOME $runtimeName
+            $startInfo.Arguments = '-NoProfile -File "' + $sleepScriptPath + '"'
+            $startInfo.WorkingDirectory = $WorktreePath
+            $startInfo.UseShellExecute = $false
+            $process = New-Object System.Diagnostics.Process
+            $process.StartInfo = $startInfo
+            [void]$process.Start()
+            $script:FakeTrainingProcess = $process
+            return [pscustomobject]@{
+                Process = $process
+                JobHandle = [IntPtr]::Zero
+                Session = $Session
+                WorktreePath = $WorktreePath
+                WorktreeAclGranted = $false
+                Completed = $false
+            }
+        }
+        Mock Stop-AutoresearchProcessTree {
+            param($Process)
+            $script:FakeTreeStopCalls++
+            if (-not $Process.HasExited) {
+                $Process.Kill()
+                [void]$Process.WaitForExit(5000)
+            }
+            return [pscustomobject]@{ Succeeded = $true; RemainingProcessIds = @() }
+        }
+
+        $savedErrorActionPreference = $ErrorActionPreference
+        try {
+            # Windows PowerShell 5.1 promotes successful native Git stderr to
+            # RemoteException when the shared test mock runs with Stop.
+            $ErrorActionPreference = 'Continue'
+            $result = Invoke-AutoresearchIteration -RepoRootPath $fixture.Root `
+                -ResultsPath $fixture.ResultsPath -PerRunTimeoutMin 0
+        } finally {
+            $ErrorActionPreference = $savedErrorActionPreference
+            if ($null -ne $script:FakeTrainingProcess) {
+                try {
+                    if (-not $script:FakeTrainingProcess.HasExited) {
+                        $script:FakeTrainingProcess.Kill()
+                        [void]$script:FakeTrainingProcess.WaitForExit(5000)
+                    }
+                } catch { }
+                $script:FakeTrainingProcessExited = $script:FakeTrainingProcess.HasExited
+                $script:FakeTrainingProcess.Dispose()
+            }
+        }
+
+        $script:FakeTreeStopCalls | Should -Be 1
+        $script:FakeTrainingProcessExited | Should -BeTrue
+        $result.Status | Should -BeExactly 'crash'
+        $resultRows = @(Get-Content -LiteralPath $fixture.ResultsPath | Where-Object { $_ -and $_ -notmatch '^commit\t' })
+        $resultRows.Count | Should -Be 1
+        ($resultRows[0] -split "`t")[3] | Should -BeExactly 'crash'
+    }
+
+    It 'does not score interrupted IdleOnly work and preserves its checkpoints' -Tag 'Issue10' {
+        $fixture = New-AutoresearchGitFixture -Name 'idle-checkpoint'
+        $resultsPath = $fixture.ResultsPath
+        $baselineRow = "commit`tval_bpb`tmemory_gb`tstatus`tdescription`r`nbase`t0.200000`t1.0`tkeep`tbaseline`r`n"
+        [System.IO.File]::WriteAllText($resultsPath, $baselineRow)
+        $resultsHash = Get-AutoresearchFixtureHash -Path $resultsPath
+
+        Mock Start-AutoresearchTrainingChild {
+            param($Session, $WorktreePath, $CheckpointRoot, $StdoutPath, $StderrPath)
+            $checkpointRun = Join-Path $CheckpointRoot 'run-idle'
+            [System.IO.Directory]::CreateDirectory($checkpointRun) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $checkpointRun 'state.txt'), 'recoverable checkpoint')
+            [System.IO.File]::WriteAllText($StdoutPath, '')
+            [System.IO.File]::WriteAllText($StderrPath, '')
+            return [pscustomobject]@{
+                Process = [pscustomobject]@{ Id = 9101; HasExited = $false; ExitCode = $null }
+                JobHandle = [IntPtr]::Zero
+                Session = $Session
+                WorktreePath = $WorktreePath
+                WorktreeAclGranted = $false
+                Completed = $false
+            }
+        }
+
+        $idleStateProvider = {
+            return [pscustomobject]@{
+                Available = $true
+                IdleMs = [int64]1000
+                IdleMinutes = 0.02
+                Reason = $null
+            }
+        }
+        $processWaitProvider = { param($Process, $WaitMilliseconds) return $false }
+        $processTreeStopper = {
+            param($Process, $GraceSeconds)
+            $Process.HasExited = $true
+            return [pscustomobject]@{ Succeeded = $true; RemainingProcessIds = @() }
+        }
+
+        $savedErrorActionPreference = $ErrorActionPreference
+        try {
+            # Windows PowerShell 5.1 promotes successful native Git stderr to
+            # RemoteException when the shared test mock runs with Stop.
+            $ErrorActionPreference = 'Continue'
+            $result = Invoke-AutoresearchIteration -RepoRootPath $fixture.Root `
+                -ResultsPath $resultsPath -PerRunTimeoutMin 1 -MonitorIdlePolicy `
+                -IdleStateProvider $idleStateProvider -ProcessWaitProvider $processWaitProvider `
+                -ProcessTreeStopper $processTreeStopper -IdleCheckIntervalMilliseconds 1
+        } finally {
+            $ErrorActionPreference = $savedErrorActionPreference
+        }
+
+        $result.Status | Should -BeExactly 'idle-policy-activity'
+        (Get-AutoresearchFixtureHash -Path $resultsPath) | Should -BeExactly $resultsHash
+        $checkpointPath = Join-Path $fixture.Root 'artifacts\checkpoints\run-idle\state.txt'
+        Test-Path -LiteralPath $checkpointPath -PathType Leaf | Should -BeTrue
+        [System.IO.File]::ReadAllText($checkpointPath) | Should -BeExactly 'recoverable checkpoint'
     }
 
     It 'records a normal short child exit code and metrics without timeout cleanup' -Tag 'Issue09' {
@@ -1848,13 +2597,38 @@ Describe 'Autoresearch experiment worktree transaction' {
         $startingLogs = @($script:AutoresearchLogRecords | Where-Object { $_.Message -ceq 'Iteration: starting uv run train.py' })
         $startingLogs.Count | Should -Be 1
         $startingLogs[0].Extra.commit | Should -BeExactly $result.Commit
-        $resultRow = [System.IO.File]::ReadAllText($fixture.ResultsPath, [System.Text.Encoding]::UTF8).TrimEnd([char[]]@("`r","`n"))
+        $resultRows = [System.IO.File]::ReadAllLines($fixture.ResultsPath, [System.Text.Encoding]::UTF8)
+        $resultRow = $resultRows[-1]
         ($resultRow -split "`t")[0] | Should -BeExactly $result.Commit
         (Get-AutoresearchFixtureHash -Path (Join-Path $fixture.Root 'train.py')) | Should -BeExactly $sourceTrainHash
         Test-Path -LiteralPath $result.WorktreePath | Should -BeFalse
         @($script:AutoresearchGitCalls | Where-Object { $_.GitArgs.Count -gt 0 -and $_.GitArgs[0] -ceq 'add' }).Count |
             Should -Be 1
         @($script:AutoresearchGitCalls | Where-Object { $_.GitArgs -contains 'commit' }).Count | Should -Be 1
+        Assert-AutoresearchGitFixtureUnchanged -Fixture $fixture
+    }
+
+    It 'cancels before training or commit and preserves source and results bytes' {
+        $fixture = New-AutoresearchGitFixture -Name 'provider-disclosure-cancelled'
+        $sourceTrainPath = Join-Path $fixture.Root 'train.py'
+        $sourceTrainHash = Get-AutoresearchFixtureHash -Path $sourceTrainPath
+        $resultsText = "commit`tval_bpb`tmemory_gb`tstatus`tdescription`r`nbase`t0.200000`t1.0`tkeep`tsynthetic prior result`r`n"
+        [System.IO.File]::WriteAllText($fixture.ResultsPath, $resultsText, (New-Object System.Text.UTF8Encoding($false)))
+        $resultsHash = Get-AutoresearchFixtureHash -Path $fixture.ResultsPath
+        $script:FakeDisclosureCancelled = $true
+
+        $result = Invoke-AutoresearchIteration -RepoRootPath $fixture.Root `
+            -ResultsPath $fixture.ResultsPath -PerRunTimeoutMin 1
+
+        $result.Status | Should -BeExactly 'cancelled'
+        (Get-AutoresearchFixtureHash -Path $sourceTrainPath) | Should -BeExactly $sourceTrainHash
+        (Get-AutoresearchFixtureHash -Path $fixture.ResultsPath) | Should -BeExactly $resultsHash
+        $script:FakeEditRoots.Count | Should -Be 1
+        $script:FakeTrainingRoots.Count | Should -Be 0
+        @($script:AutoresearchGitCalls | Where-Object { $_.GitArgs -contains 'commit' }).Count | Should -Be 0
+        @($script:AutoresearchGitCalls | Where-Object { $_.GitArgs.Count -gt 0 -and $_.GitArgs[0] -ceq 'add' }).Count |
+            Should -Be 0
+        Test-Path -LiteralPath $result.WorktreePath | Should -BeFalse
         Assert-AutoresearchGitFixtureUnchanged -Fixture $fixture
     }
 
@@ -1998,6 +2772,15 @@ Describe 'Autoresearch experiment worktree transaction' {
             return [pscustomobject]@{ Name = 'autoresearch/experiment-loop-failure'; BaseCommit = $script:LoopFixture.OriginalHead }
         }
         Mock Set-WorkloadEnvironment {}
+        Mock Get-RunModelIdentityMetadata {
+            return [pscustomobject]@{
+                schemaVersion = 1
+                status        = 'resolved'
+                source        = 'mock'
+                id            = ('d' * 64)
+                reason        = $null
+            }
+        }
         Mock Initialize-ResultsTsv {}
         Mock Limit-RunLogs {}
         Mock Invoke-AutoresearchIteration {
@@ -2057,6 +2840,15 @@ Describe 'Autoresearch experiment worktree transaction' {
         Mock Invoke-IdlePolicyGate { return $true }
         Mock Assert-AutoresearchGeneratedCodeReviewAvailable {}
         Mock Set-WorkloadEnvironment {}
+        Mock Get-RunModelIdentityMetadata {
+            return [pscustomobject]@{
+                schemaVersion = 1
+                status        = 'resolved'
+                source        = 'mock'
+                id            = ('d' * 64)
+                reason        = $null
+            }
+        }
         Mock Initialize-ResultsTsv {}
         Mock Limit-RunLogs {}
         Mock Stop-AutoresearchProcessTree {
@@ -2110,6 +2902,56 @@ Describe 'Autoresearch experiment worktree transaction' {
         } finally {
             $script:RepoRoot = $previousRepoRoot
         }
+        Assert-AutoresearchGitFixtureUnchanged -Fixture $fixture
+    }
+
+    It 'fails closed and retains an approved candidate when the isolation session is missing' {
+        $fixture = New-AutoresearchGitFixture -Name 'missing-training-isolation'
+        $script:FakeTrainContent = "print('approved but uncontained candidate')"
+        $script:AutoresearchIsolationSession = $null
+        $failureMessage = $null
+
+        try {
+            Invoke-AutoresearchIteration -RepoRootPath $fixture.Root `
+                -ResultsPath $fixture.ResultsPath -PerRunTimeoutMin 1 | Out-Null
+        } catch {
+            $failureMessage = $_.Exception.Message
+        }
+
+        $failureMessage | Should -Match 'no unrestricted process ran'
+        $failureMessage | Should -Match 'No active Windows isolation session exists'
+        $script:FakeTrainingRoots.Count | Should -Be 0
+        Should -Invoke Start-AutoresearchTrainingChild -Times 0 -Exactly -Scope It
+        Should -Invoke Start-Process -Times 0 -Exactly -Scope It
+        $retainedWorktrees = @(Get-ChildItem -LiteralPath (Join-Path $fixture.Root 'worktrees') -Directory -Filter 'iteration-*')
+        $retainedWorktrees.Count | Should -Be 1
+        [System.IO.File]::ReadAllText((Join-Path $retainedWorktrees[0].FullName 'train.py'), [System.Text.Encoding]::UTF8) |
+            Should -BeExactly $script:FakeTrainContent
+        (Get-AutoresearchFixtureGit -Root $fixture.Root -GitArgs @('rev-parse','HEAD')) | Should -BeExactly $fixture.OriginalHead
+        Assert-AutoresearchGitFixtureUnchanged -Fixture $fixture
+    }
+
+    It 'retains an approved candidate when isolation setup fails and never falls back' {
+        $fixture = New-AutoresearchGitFixture -Name 'training-isolation-setup-failure'
+        $script:FakeTrainContent = "print('candidate retained after setup failure')"
+        Mock Start-AutoresearchTrainingChild { throw 'synthetic AppContainer setup failure' }
+
+        $failureMessage = $null
+        try {
+            Invoke-AutoresearchIteration -RepoRootPath $fixture.Root `
+                -ResultsPath $fixture.ResultsPath -PerRunTimeoutMin 1 | Out-Null
+        } catch {
+            $failureMessage = $_.Exception.Message
+        }
+
+        $failureMessage | Should -Match 'no unrestricted process ran'
+        $failureMessage | Should -Match 'synthetic AppContainer setup failure'
+        Should -Invoke Start-Process -Times 0 -Exactly -Scope It
+        $retainedWorktrees = @(Get-ChildItem -LiteralPath (Join-Path $fixture.Root 'worktrees') -Directory -Filter 'iteration-*')
+        $retainedWorktrees.Count | Should -Be 1
+        [System.IO.File]::ReadAllText((Join-Path $retainedWorktrees[0].FullName 'train.py'), [System.Text.Encoding]::UTF8) |
+            Should -BeExactly $script:FakeTrainContent
+        (Get-AutoresearchFixtureGit -Root $fixture.Root -GitArgs @('rev-parse','HEAD')) | Should -BeExactly $fixture.OriginalHead
         Assert-AutoresearchGitFixtureUnchanged -Fixture $fixture
     }
 
@@ -2194,6 +3036,15 @@ Describe 'Invoke-AutoresearchLoopCore reliability' {
             }
         }
         Mock Set-WorkloadEnvironment { }
+        Mock Get-RunModelIdentityMetadata {
+            return [pscustomobject]@{
+                schemaVersion = 1
+                status        = 'resolved'
+                source        = 'mock'
+                id            = ('d' * 64)
+                reason        = $null
+            }
+        }
         Mock Initialize-ResultsTsv { }
         Mock Limit-RunLogs { $script:LoopLimitRunLogsCalls++ }
         Mock Get-AutoresearchLoopTime { return $script:LoopFakeTime }
@@ -2246,6 +3097,48 @@ Describe 'Invoke-AutoresearchLoopCore reliability' {
         $summary[0].Extra.successfulIterations | Should -Be 2
         $summary[0].Extra.failedIterations | Should -Be 0
         $summary[0].Extra.consecutiveFailures | Should -Be 0
+        $startRecord = @($script:AutoresearchLogRecords | Where-Object { $_.Message -ceq 'Starting autoresearch loop' })[0]
+        $startRecord.Extra.provider | Should -BeExactly 'ollama'
+        $startRecord.Extra.model | Should -BeExactly 'qwen2.5-coder:latest'
+        $startRecord.Extra.modelIdentity.status | Should -BeExactly 'resolved'
+        $startRecord.Extra.modelIdentity.id | Should -BeExactly ('d' * 64)
+    }
+
+    It 'returns cleanly on provider disclosure cancellation without retrying' {
+        $script:LoopOutcomes = @(
+            (New-AutoresearchLoopTestOutcome -Status 'cancelled'),
+            (New-AutoresearchLoopTestOutcome -Status 'keep')
+        )
+
+        $result = Invoke-AutoresearchLoopCore
+
+        $result | Should -Be 0
+        $script:LoopIterationCalls | Should -Be 1
+        $script:LoopBackoffDelays.Count | Should -Be 0
+        $summary = @($script:AutoresearchLogRecords | Where-Object { $_.Message -ceq "Autoresearch loop finished with status 'cancelled'." })
+        $summary.Count | Should -Be 1
+        $summary[0].Extra.exitCode | Should -Be 0
+        $summary[0].Extra.attemptedIterations | Should -Be 1
+        $summary[0].Extra.successfulIterations | Should -Be 0
+        $summary[0].Extra.failedIterations | Should -Be 0
+    }
+
+    It 'stops with a nonzero result when provider disclosure presentation fails' {
+        $script:LoopOutcomes = @(
+            (New-AutoresearchLoopTestOutcome -Throw -Marker 'AutoresearchAiPromptDisclosureFailure'),
+            (New-AutoresearchLoopTestOutcome -Status 'keep')
+        )
+
+        $result = Invoke-AutoresearchLoopCore
+
+        $result | Should -Be 1
+        $script:LoopIterationCalls | Should -Be 1
+        $script:LoopBackoffDelays.Count | Should -Be 0
+        $summary = @($script:AutoresearchLogRecords | Where-Object { $_.Message -ceq "Autoresearch loop finished with status 'provider-disclosure-failure'." })
+        $summary.Count | Should -Be 1
+        $summary[0].Extra.exitCode | Should -Be 1
+        $summary[0].Extra.attemptedIterations | Should -Be 1
+        $summary[0].Extra.failedIterations | Should -Be 0
     }
 
     It 'counts valid discards as success and resets consecutive failures after mixed outcomes' {
@@ -2392,6 +3285,23 @@ Describe 'Invoke-AutoresearchLoopCore reliability' {
         $summary.Count | Should -Be 1
     }
 
+    It 'stops immediately on an isolation failure without retrying in the active session' {
+        $script:LoopOutcomes = @(
+            (New-AutoresearchLoopTestOutcome -Throw -Marker 'AutoresearchIsolationFailure'),
+            (New-AutoresearchLoopTestOutcome -Status 'keep')
+        )
+
+        $result = Invoke-AutoresearchLoopCore
+
+        $result | Should -Be 5
+        $script:LoopIterationCalls | Should -Be 1
+        $script:LoopBackoffDelays.Count | Should -Be 0
+        $summary = @($script:AutoresearchLogRecords | Where-Object { $_.Message -ceq "Autoresearch loop finished with status 'isolation-failure'." })
+        $summary.Count | Should -Be 1
+        $summary[0].Extra.status | Should -BeExactly 'isolation-failure'
+        $summary[0].Extra.exitCode | Should -Be 5
+    }
+
     It 'does not start another iteration when activity resumes during the previous run' {
         $script:SchedulerPolicy = 'IdleOnly'
         $script:LoopIdleState = [pscustomobject]@{
@@ -2475,6 +3385,84 @@ Describe 'Invoke-AutoresearchLoopCore reliability' {
             Should -Be 1
     }
 
+    It 'fails the IdleOnly loop closed when idle state becomes unavailable and cleanup is unverifiable' {
+        $script:SchedulerPolicy = 'IdleOnly'
+        $script:LoopIdleProviderCalls = 0
+        $script:LoopMonitorFlags = @()
+        $script:LoopTreeStopCalls = @()
+        $idleStateProvider = {
+            $script:LoopIdleProviderCalls++
+            if ($script:LoopIdleProviderCalls -lt 3) {
+                return [pscustomobject]@{
+                    Available = $true
+                    IdleMs = [int64]300000
+                    IdleMinutes = 5
+                    Reason = $null
+                }
+            }
+
+            return [pscustomobject]@{
+                Available = $false
+                IdleMs = $null
+                IdleMinutes = $null
+                Reason = 'Windows idle detection failed.'
+            }
+        }
+        $resultsHash = Get-AutoresearchFixtureHash -Path $script:LoopCoreFixture.ResultsPath
+
+        Mock Invoke-IdlePolicyGate { return $true }
+        Mock Invoke-AutoresearchIteration {
+            param(
+                $RepoRootPath,
+                $ResultsPath,
+                $PerRunTimeoutMin,
+                $SkipAiEdit,
+                $BaselineRun,
+                $ExperimentBranch,
+                $MonitorIdlePolicy,
+                $IdleStateProvider
+            )
+            $script:LoopIterationCalls++
+            $script:LoopMonitorFlags += [bool]$MonitorIdlePolicy
+            $fakeProcess = [pscustomobject]@{ Id = 4322; HasExited = $false; ExitCode = $null }
+            $processWaitProvider = { param($Process, $WaitMilliseconds) return $false }
+            $processTreeStopper = {
+                param($Process, $GraceSeconds)
+                $script:LoopTreeStopCalls += [pscustomobject]@{
+                    ProcessId = $Process.Id
+                    GraceSeconds = $GraceSeconds
+                }
+                return [pscustomobject]@{
+                    Succeeded = $false
+                    RemainingProcessIds = @($Process.Id, 4323)
+                }
+            }
+            $waitResult = Wait-AutoresearchProcess -Process $fakeProcess -TimeoutMilliseconds 10000 `
+                -MonitorIdlePolicy:$MonitorIdlePolicy -IdleStateProvider $IdleStateProvider `
+                -ProcessWaitProvider $processWaitProvider -ProcessTreeStopper $processTreeStopper `
+                -IdleCheckIntervalMilliseconds 1
+            return @{ Status = $waitResult.Outcome; Commit = 'mocked' }
+        }
+
+        $result = Invoke-AutoresearchLoopCore -IdleStateProvider $idleStateProvider
+
+        $result | Should -Be 3
+        $script:LoopIterationCalls | Should -Be 1
+        $script:LoopMonitorFlags | Should -Be @($true)
+        $script:LoopIdleProviderCalls | Should -Be 3
+        $script:LoopTreeStopCalls.Count | Should -Be 1
+        $script:LoopTreeStopCalls[0].ProcessId | Should -Be 4322
+        $script:LoopTreeStopCalls[0].GraceSeconds | Should -Be 15
+        (Get-AutoresearchFixtureHash -Path $script:LoopCoreFixture.ResultsPath) | Should -BeExactly $resultsHash
+        @($script:AutoresearchLogRecords | Where-Object { $_.Message -ceq 'Autoresearch iteration #2 starting' }).Count |
+            Should -Be 0
+        $summary = @($script:AutoresearchLogRecords | Where-Object {
+            $_.Message -ceq "Autoresearch loop finished with status 'uncontained-process'."
+        })
+        $summary.Count | Should -Be 1
+        $summary[0].Extra.exitCode | Should -Be 3
+    }
+
     It 'records an idle-policy skip as a successful zero-attempt terminal outcome' {
         Mock Invoke-IdlePolicyGate { return $false }
 
@@ -2496,6 +3484,12 @@ Describe 'Invoke-AutoresearchLoop repository lock' {
         $script:LoopLockWorkerRecords = @()
         $script:LoopLockRecoveryRecords = @()
         $script:AutoresearchLoopLock = $null
+        Mock Assert-AutoresearchSourceCheckoutClean { }
+        Mock Assert-AutoresearchGeneratedCodeReviewAvailable { }
+        Mock Initialize-AutoresearchIsolationSession {
+            return [pscustomobject]@{ Active = $true; ProfileName = 'pester-loop-lock-isolation' }
+        }
+        Mock Remove-AutoresearchIsolationSession { }
     }
 
     AfterEach {
@@ -2615,6 +3609,16 @@ Describe 'Invoke-AutoresearchLoop repository lock' {
         }
     }
 
+    It 'rejects RunNow while RunLoop owns the repository and preserves the active run' {
+        Assert-AutoresearchWorkloadContention -OwnerMode RunLoop -ContenderMode RunNow `
+            -Name 'runloop-owner-runnow-contender'
+    }
+
+    It 'rejects RunLoop while RunNow owns the repository and preserves the active run' {
+        Assert-AutoresearchWorkloadContention -OwnerMode RunNow -ContenderMode RunLoop `
+            -Name 'runnow-owner-runloop-contender'
+    }
+
     It 'releases the mutex in finally when the loop raises an unexpected exception' {
         $fixture = New-AutoresearchGitFixture -Name 'unexpected-loop-error'
         $script:LoopLockFixtures += $fixture
@@ -2657,19 +3661,22 @@ Describe 'Invoke-AutoresearchLoop repository lock' {
         $script:LoopLockRecoveryRecords[0].Message | Should -Match 'stale autoresearch repository lock owner'
     }
 
-    It 'acquires a RunLoop lock before initializing storage or running preflight' {
+    It 'acquires the shared action lock before initializing storage or running preflight' {
         $launchPath = Join-Path $PSScriptRoot '..\scripts\launch.ps1'
         $source = [System.IO.File]::ReadAllText($launchPath, [System.Text.Encoding]::UTF8)
-        $mainMatch = [regex]::Match($source, '(?s)try\s*\{\s*if\s*\(\$RunLoop\)\s*\{(?<lockBlock>.*?)\}\s*Initialize-LauncherStorage')
+        $mainMatch = [regex]::Match($source, '(?s)try\s*\{\s*if\s*\(\$RunNow\s+-or\s+\$RunLoop\)\s*\{(?<lockBlock>.*?)\}\s*Initialize-LauncherStorage')
         $mainMatch.Success | Should -BeTrue
-        $mainMatch.Groups['lockBlock'].Value | Should -Match 'Enter-AutoresearchLoopLock -RepoRootPath \$RepoRoot'
-        $mainMatch.Groups['lockBlock'].Value | Should -Match 'if \(-not \$loopLock\.Acquired\)'
+        $mainMatch.Groups['lockBlock'].Value | Should -Match '\$requestedWorkload\s*=\s*if \(\$RunNow\)'
+        $mainMatch.Groups['lockBlock'].Value | Should -Match 'Acquire-AutoresearchActionLock -Workload \$requestedWorkload'
 
         $mainStart = $mainMatch.Index
         $storagePosition = $source.IndexOf('Initialize-LauncherStorage', $mainStart, [System.StringComparison]::Ordinal)
         $preflightPosition = $source.IndexOf('Invoke-Preflight', $mainStart, [System.StringComparison]::Ordinal)
         $loopPosition = $source.IndexOf('Invoke-AutoresearchLoop', $mainStart, [System.StringComparison]::Ordinal)
+        $guiActionLockPosition = $source.IndexOf('Acquire-AutoresearchActionLock -Workload $requestedWorkload', $storagePosition, [System.StringComparison]::Ordinal)
         $storagePosition | Should -BeGreaterThan $mainStart
+        $guiActionLockPosition | Should -BeGreaterThan $storagePosition
+        $guiActionLockPosition | Should -BeLessThan $preflightPosition
         $preflightPosition | Should -BeGreaterThan $storagePosition
         $loopPosition | Should -BeGreaterThan $preflightPosition
     }
@@ -2837,12 +3844,18 @@ function script:New-FakeTaskService {
         $stopOnIdleEnd = ([bool]$this.Settings.IdleSettings.StopOnIdleEnd).ToString().ToLowerInvariant()
         $duration = [System.Security.SecurityElement]::Escape([string]$this.Settings.IdleSettings.IdleDuration)
         $waitTimeout = [System.Security.SecurityElement]::Escape([string]$this.Settings.IdleSettings.WaitTimeout)
+        $restartOnFailure = ''
+        if ([int]$this.Settings.RestartCount -gt 0) {
+            $restartCount = [int]$this.Settings.RestartCount
+            $restartInterval = [System.Security.SecurityElement]::Escape([string]$this.Settings.RestartInterval)
+            $restartOnFailure = "<RestartOnFailure><Interval>$restartInterval</Interval><Count>$restartCount</Count></RestartOnFailure>"
+        }
         return @"
 <Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Author>$author</Author><Description>$description</Description></RegistrationInfo>
   <Triggers />
   <Principals><Principal><UserId>$userId</UserId><LogonType>$logonType</LogonType><RunLevel>$runLevel</RunLevel></Principal></Principals>
-  <Settings><RunOnlyIfIdle>$runOnlyIfIdle</RunOnlyIfIdle><IdleSettings><Duration>$duration</Duration><WaitTimeout>$waitTimeout</WaitTimeout><StopOnIdleEnd>$stopOnIdleEnd</StopOnIdleEnd></IdleSettings></Settings>
+  <Settings>$restartOnFailure<RunOnlyIfIdle>$runOnlyIfIdle</RunOnlyIfIdle><IdleSettings><Duration>$duration</Duration><WaitTimeout>$waitTimeout</WaitTimeout><StopOnIdleEnd>$stopOnIdleEnd</StopOnIdleEnd></IdleSettings></Settings>
   <Actions><Exec><Command>$command</Command><Arguments>$arguments</Arguments><WorkingDirectory>$workingDirectory</WorkingDirectory></Exec></Actions>
 </Task>
 "@
@@ -2895,6 +3908,17 @@ Describe 'Get-TaskXml' {
         Should -Invoke Unregister-ScheduledTask -Times 0 -Exactly -Scope It
     }
 
+    It 'keeps a synthetic API key out of Scheduled Task XML' {
+        $script:SchedulerPolicy = 'Interactive'
+        $script:ScheduleFrequency = 'Daily'
+        $script:ScheduleTime = '18:00'
+        $script:ApiKey = 'synthetic-task-xml-credential-only'
+
+        $xml = [xml](Get-TaskXml -TaskServiceProvider { $script:FakeTaskService })
+
+        $xml.OuterXml | Should -Not -Match 'synthetic-task-xml-credential-only'
+    }
+
     It 'uses the supplied interpreter plan for the task action' {
         $script:SchedulerPolicy = 'Interactive'
         $script:ScheduleFrequency = 'Daily'
@@ -2942,6 +3966,22 @@ Describe 'Get-TaskXml' {
         ($xml.SelectSingleNode('//t:Settings/t:IdleSettings/t:WaitTimeout', $ns).InnerText) | Should -Be 'PT0M'
         ($xml.SelectSingleNode('//t:Settings/t:IdleSettings/t:StopOnIdleEnd', $ns).InnerText) | Should -Be 'true'
         ($xml.SelectSingleNode('//t:RegistrationInfo/t:Description', $ns).InnerText) | Should -Match 'Unattended'
+    }
+
+    It 'omits scheduler restart-on-failure settings for every policy' {
+        foreach ($policy in @('Interactive', 'IdleOnly', 'Unattended')) {
+            $script:SchedulerPolicy = $policy
+            $script:ScheduleFrequency = 'Daily'
+            $script:ScheduleTime = '18:00'
+
+            $xml = [xml](Get-TaskXml -TaskServiceProvider { $script:FakeTaskService })
+            $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+            $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+
+            $xml.SelectSingleNode('//t:Settings/t:RestartOnFailure', $ns) | Should -BeNullOrEmpty
+            $script:FakeTaskService.FakeTask.Settings.RestartCount | Should -Be 0
+            $script:FakeTaskService.FakeTask.Settings.RestartInterval | Should -BeNullOrEmpty
+        }
     }
 }
 
@@ -3214,21 +4254,43 @@ Describe 'Continuous IdleOnly process supervision' {
 
 Describe 'Register-LauncherTask' {
     BeforeEach {
+        $script:Provider = 'ollama'
+        $script:SchedulerPolicy = 'Interactive'
+        $script:ScheduleFrequency = 'Daily'
+        $script:ScheduleTime = '18:00'
         $script:registerCount = 0
         $script:unregisterCount = 0
         $script:historyCount = 0
         $script:registeredTaskProbes = 0
+        $script:taskStore = @{}
+        $script:targetTaskKey = "$($script:TaskPath)|$($script:TaskName)"
+        $script:registrationForceValues = @()
+        $script:registrationTargets = @()
         Mock Write-Json { }
+        Mock Initialize-LauncherStorage { }
         Mock Get-TaskXml {
             param([psobject]$Plan)
             return '<Task />'
         }
         Mock Enable-TaskHistoryLog { $script:historyCount++ }
-        Mock Register-ScheduledTask { $script:registerCount++ }
-        Mock Unregister-ScheduledTask { $script:unregisterCount++ }
+        Mock Export-ScheduledTask {
+            return $script:taskStore[$script:targetTaskKey]
+        }
+        Mock Register-ScheduledTask {
+            param([string]$TaskName, [string]$TaskPath, [string]$Xml, [switch]$Force)
+            $script:registerCount++
+            $script:registrationForceValues += [bool]$Force
+            $script:registrationTargets += "$TaskPath|$TaskName"
+            $script:taskStore["$TaskPath|$TaskName"] = $Xml
+        }
+        Mock Unregister-ScheduledTask {
+            param([string]$TaskPath, [string]$TaskName)
+            $script:unregisterCount++
+            [void]$script:taskStore.Remove("$TaskPath|$TaskName")
+        }
         Mock Get-RegisteredLauncherTask {
             $script:registeredTaskProbes++
-            if ($script:registeredTaskProbes -eq 1) { return $null }
+            if (-not $script:taskStore.ContainsKey($script:targetTaskKey)) { return $null }
             return [pscustomobject]@{
                 TaskPath = $script:TaskPath
                 TaskName = $script:TaskName
@@ -3243,11 +4305,146 @@ Describe 'Register-LauncherTask' {
         Register-LauncherTask
         Register-LauncherTask
         $script:registerCount | Should -Be 2
-        $script:unregisterCount | Should -Be 1
+        $script:unregisterCount | Should -Be 0
         $script:historyCount | Should -Be 2
+        $script:taskStore.Count | Should -Be 1
+        $script:registrationForceValues[0] | Should -BeFalse
+        $script:registrationForceValues[1] | Should -BeTrue
+        $script:registrationTargets | Should -Be @($script:targetTaskKey, $script:targetTaskKey)
+    }
+
+    It 'leaves an existing task unchanged when XML generation fails' {
+        $oldTaskXml = '<Task><Actions><Exec><Command>old-launcher.exe</Command></Exec></Actions>' +
+            '<Triggers><CalendarTrigger /></Triggers></Task>'
+        $script:taskStore[$script:targetTaskKey] = $oldTaskXml
+        Mock Get-TaskXml { throw 'simulated XML generation failure' }
+
+        { Register-LauncherTask } | Should -Throw -ExpectedMessage '*simulated XML generation failure*'
+
+        $script:taskStore[$script:targetTaskKey] | Should -BeExactly $oldTaskXml
+        $script:registerCount | Should -Be 0
+        $script:unregisterCount | Should -Be 0
+        Should -Invoke Export-ScheduledTask -Times 0 -Exactly -Scope It
+    }
+
+    It 'leaves an existing task unchanged when generated XML is invalid' {
+        $oldTaskXml = '<Task><Actions><Exec><Command>old-launcher.exe</Command></Exec></Actions></Task>'
+        $script:taskStore[$script:targetTaskKey] = $oldTaskXml
+        Mock Get-TaskXml { return '<Task' }
+
+        { Register-LauncherTask } | Should -Throw -ExpectedMessage '*scheduled task XML is invalid*'
+
+        $script:taskStore[$script:targetTaskKey] | Should -BeExactly $oldTaskXml
+        $script:registerCount | Should -Be 0
+        $script:unregisterCount | Should -Be 0
+        Should -Invoke Export-ScheduledTask -Times 0 -Exactly -Scope It
+    }
+
+    It 'leaves an existing task unchanged when its rollback export fails' {
+        $oldTaskXml = '<Task><Actions><Exec><Command>old-launcher.exe</Command></Exec></Actions></Task>'
+        $script:taskStore[$script:targetTaskKey] = $oldTaskXml
+        Mock Export-ScheduledTask { throw 'simulated task export failure' }
+
+        { Register-LauncherTask } | Should -Throw -ExpectedMessage '*could not be exported for safe replacement*'
+
+        $script:taskStore[$script:targetTaskKey] | Should -BeExactly $oldTaskXml
+        $script:registerCount | Should -Be 0
+        $script:unregisterCount | Should -Be 0
+    }
+
+    It 'restores the existing definition when replacement registration fails' {
+        $oldTaskXml = '<Task><Actions><Exec><Command>old-launcher.exe</Command></Exec></Actions>' +
+            '<Triggers><CalendarTrigger><ScheduleByDay /></CalendarTrigger></Triggers>' +
+            '<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings></Task>'
+        $newTaskXml = '<Task><Actions><Exec><Command>new-launcher.exe</Command></Exec></Actions>' +
+            '<Triggers><CalendarTrigger /></Triggers></Task>'
+        $script:newTaskXml = $newTaskXml
+        $script:taskStore[$script:targetTaskKey] = $oldTaskXml
+        Mock Get-TaskXml { return $script:newTaskXml }
+        Mock Register-ScheduledTask {
+            param([string]$TaskName, [string]$TaskPath, [string]$Xml, [switch]$Force)
+            $script:registerCount++
+            $script:registrationForceValues += [bool]$Force
+            $script:registrationTargets += "$TaskPath|$TaskName"
+            $script:taskStore["$TaskPath|$TaskName"] = $Xml
+            if ($Xml -eq $script:newTaskXml) { throw 'simulated replacement registration failure' }
+        }
+
+        $message = $null
+        try { Register-LauncherTask } catch { $message = $_.Exception.Message }
+
+        $message | Should -Match 'previous task definition was restored'
+        $script:taskStore[$script:targetTaskKey] | Should -BeExactly $oldTaskXml
+        $script:registerCount | Should -Be 2
+        $script:unregisterCount | Should -Be 0
+        $script:registrationForceValues | Should -Be @($true, $true)
+        $script:registrationTargets | Should -Be @($script:targetTaskKey, $script:targetTaskKey)
+    }
+
+    It 'returns a distinct exit code when replacement rollback fails' {
+        $oldTaskXml = '<Task><Actions><Exec><Command>old-launcher.exe</Command></Exec></Actions>' +
+            '<Triggers><CalendarTrigger /></Triggers></Task>'
+        $newTaskXml = '<Task><Actions><Exec><Command>new-launcher.exe</Command></Exec></Actions></Task>'
+        $script:newTaskXml = $newTaskXml
+        $script:taskStore[$script:targetTaskKey] = $oldTaskXml
+        Mock Get-TaskXml { return $script:newTaskXml }
+        Mock Register-ScheduledTask {
+            param([string]$TaskName, [string]$TaskPath, [string]$Xml, [switch]$Force)
+            $script:registerCount++
+            $script:taskStore["$TaskPath|$TaskName"] = $Xml
+            throw 'simulated scheduler rejection'
+        }
+
+        $errorRecord = $null
+        try { Register-LauncherTask } catch { $errorRecord = $_ }
+
+        $errorRecord.Exception.Message | Should -Match 'replacement failed and rollback failed'
+        $errorRecord.Exception.Data['FailureCode'] | Should -BeExactly 'ScheduledTaskRollbackFailed'
+        (Get-LauncherErrorExitCode -ErrorRecord $errorRecord) | Should -Be 2
+        $script:registerCount | Should -Be 2
+        $script:unregisterCount | Should -Be 0
+    }
+
+    It 'updates only the configured task on successful replacement' {
+        $oldTaskXml = '<Task><Actions><Exec><Command>old-launcher.exe</Command></Exec></Actions></Task>'
+        $newTaskXml = '<Task><Actions><Exec><Command>new-launcher.exe</Command></Exec></Actions></Task>'
+        $script:newTaskXml = $newTaskXml
+        $otherTaskKey = '\\Other\\|UnrelatedTask'
+        $otherTaskXml = '<Task><Actions><Exec><Command>unrelated.exe</Command></Exec></Actions></Task>'
+        $script:taskStore[$script:targetTaskKey] = $oldTaskXml
+        $script:taskStore[$otherTaskKey] = $otherTaskXml
+        Mock Get-TaskXml { return $script:newTaskXml }
+
+        Register-LauncherTask
+
+        $script:taskStore[$script:targetTaskKey] | Should -BeExactly $newTaskXml
+        $script:taskStore[$otherTaskKey] | Should -BeExactly $otherTaskXml
+        $script:taskStore.Count | Should -Be 2
+        $script:registerCount | Should -Be 1
+        $script:unregisterCount | Should -Be 0
+        $script:registrationForceValues[0] | Should -BeTrue
+        $script:registrationTargets | Should -Be @($script:targetTaskKey)
+    }
+
+    It 'refuses to replace a same-named task in another folder' {
+        $otherTaskKey = '\\Legacy\\|Autoresearch-Train'
+        $oldTaskXml = '<Task><Actions><Exec><Command>old-launcher.exe</Command></Exec></Actions></Task>'
+        $script:taskStore[$otherTaskKey] = $oldTaskXml
+        Mock Get-RegisteredLauncherTask {
+            return [pscustomobject]@{ TaskPath = '\\Legacy\\'; TaskName = $script:TaskName }
+        }
+
+        { Register-LauncherTask } | Should -Throw -ExpectedMessage '*exists outside the configured task path*'
+
+        $script:taskStore[$otherTaskKey] | Should -BeExactly $oldTaskXml
+        $script:registerCount | Should -Be 0
+        $script:unregisterCount | Should -Be 0
     }
 
     It 'refuses before changing an existing task when no compatible interpreter is available' {
+        $script:taskStore[$script:targetTaskKey] = `
+            '<Task><Actions><Exec><Command>old-launcher.exe</Command></Exec></Actions></Task>'
+        $originalTaskXml = $script:taskStore[$script:targetTaskKey]
         Mock Get-PwshExePath {
             throw 'No compatible PowerShell executable was found. Install PowerShell 7 (pwsh.exe) or use Windows PowerShell 5.1 (powershell.exe).'
         }
@@ -3257,6 +4454,157 @@ Describe 'Register-LauncherTask' {
         $script:registerCount | Should -Be 0
         $script:historyCount | Should -Be 0
         $script:registeredTaskProbes | Should -Be 0
+        $script:taskStore[$script:targetTaskKey] | Should -BeExactly $originalTaskXml
+    }
+
+    It 'refuses GUI-only cloud registration before replacing an existing task' -Tag 'Issue02' {
+        $script:Provider = 'openai'
+        $script:ApiKey = 'synthetic-issue02-key'
+        $script:SchedulerPolicy = 'Interactive'
+        $script:ScheduleFrequency = 'Daily'
+        $script:ScheduleTime = '18:00'
+        Mock Initialize-LauncherStorage { }
+        Mock Get-CurrentWindowsUserSid { return 'S-1-5-21-100-200-300-1001' }
+        Mock Read-WindowsGenericCredential { return $null }
+        Mock Get-TaskLauncherPlan {
+            return [pscustomobject]@{
+                PowerShellPath = 'powershell.exe'
+                TaskActionArguments = '-NoProfile -File launch.ps1 -NoGui -TaskSupervisor'
+            }
+        }
+        Mock Get-RegisteredLauncherTask {
+            return [pscustomobject]@{ TaskPath = $script:TaskPath; TaskName = $script:TaskName }
+        }
+
+        { Register-LauncherTask } | Should -Throw -ExpectedMessage '*Windows Credential Manager*'
+
+        Should -Invoke Unregister-ScheduledTask -Times 0 -Exactly -Scope It
+        Should -Invoke Register-ScheduledTask -Times 0 -Exactly -Scope It
+        $script:registeredTaskProbes | Should -Be 0
+        $script:historyCount | Should -Be 0
+    }
+
+    It 'registers a cloud task from the matching secure store without serializing its key' -Tag 'Issue02' {
+        $script:Provider = 'openai'
+        $script:ApiKey = 'synthetic-issue02-key'
+        $script:SchedulerPolicy = 'IdleOnly'
+        $script:ScheduleFrequency = 'Daily'
+        $script:ScheduleTime = '18:00'
+        $script:DefaultsPath = Join-Path $TestDrive 'issue02-launch.json'
+        $script:LegacyDefaultsPath = Join-Path $TestDrive 'legacy-launch.json'
+        $script:credentialRegisterLogs = @()
+        $script:credentialRegisterXml = $null
+        $script:credentialRegisterPlan = $null
+        Mock Initialize-LauncherStorage { }
+        Mock Get-CurrentWindowsUserSid { return 'S-1-5-21-100-200-300-1001' }
+        Mock Read-WindowsGenericCredential {
+            return [pscustomobject]@{
+                Target = 'myTech.Today/autoresearch-win-rtx-scheduled/openai'
+                UserName = 'S-1-5-21-100-200-300-1001'
+                Secret = 'synthetic-issue02-key'
+                Persistence = 2
+            }
+        }
+        Mock Get-PwshExePath { return 'C:\Program Files\PowerShell\7\pwsh.exe' }
+        Mock Get-RegisteredLauncherTask { return $null }
+        Mock Get-TaskXml {
+            param([psobject]$Plan)
+            $script:credentialRegisterPlan = $Plan
+            return '<Task><Arguments>-NoGui -TaskSupervisor</Arguments></Task>'
+        }
+        Mock Register-ScheduledTask {
+            param([string]$TaskName, [string]$TaskPath, [string]$Xml)
+            $script:registerCount++
+            $script:credentialRegisterXml = $Xml
+        }
+        Mock Write-Json {
+            param([string]$Level, [string]$Message, [hashtable]$Extra)
+            $script:credentialRegisterLogs += (ConvertTo-Json -InputObject @{ Level = $Level; Message = $Message; Extra = $Extra } -Depth 10 -Compress)
+        }
+        Mock Ensure-LauncherDirectoryAcl { }
+
+        Save-LaunchDefaults -Values @{
+            Provider = $script:Provider
+            Model = 'gpt-4o'
+            ApiKey = 'synthetic-issue02-key'
+        }
+        Register-LauncherTask
+
+        $script:registerCount | Should -Be 1
+        $script:unregisterCount | Should -Be 0
+        $script:credentialRegisterXml | Should -Not -Match 'synthetic-issue02-key'
+        $script:credentialRegisterPlan.TaskActionArguments | Should -Not -Match 'synthetic-issue02-key'
+        $script:credentialRegisterPlan.WorkloadArguments | Should -Not -Match 'synthetic-issue02-key'
+        ($script:credentialRegisterLogs -join "`n") | Should -Not -Match 'synthetic-issue02-key'
+        (Get-Content -LiteralPath $script:DefaultsPath -Raw) | Should -Not -Match 'synthetic-issue02-key'
+    }
+}
+
+Describe 'Scheduled provider credential lookup' -Tag 'Issue02' {
+    BeforeEach {
+        $script:credentialSid = 'S-1-5-21-100-200-300-1001'
+        $script:credentialFixture = [pscustomobject]@{
+            Target = 'myTech.Today/autoresearch-win-rtx-scheduled/openai'
+            UserName = $script:credentialSid
+            Secret = 'synthetic-scheduled-provider-key'
+            Persistence = 2
+        }
+        Mock Get-CurrentWindowsUserSid { return $script:credentialSid }
+        Mock Read-WindowsGenericCredential { return $script:credentialFixture }
+    }
+
+    It 'uses a provider-specific target and accepts a persistent credential tagged for the current SID' {
+        $target = Get-ScheduledCredentialTarget -ProviderName openai
+        $target | Should -Be 'myTech.Today/autoresearch-win-rtx-scheduled/openai'
+
+        $credential = Get-ScheduledProviderCredential -ProviderName openai -SchedulerPolicy Interactive
+
+        $credential.Target | Should -Be $target
+        $credential.PrincipalSid | Should -Be $script:credentialSid
+        $credential.Credential.UserName | Should -Be $script:credentialSid
+        $credential.Credential.GetNetworkCredential().Password | Should -Be 'synthetic-scheduled-provider-key'
+        $script:credentialFixture.Secret | Should -BeNullOrEmpty
+        Should -Invoke Read-WindowsGenericCredential -Times 1 -Exactly -Scope It -ParameterFilter {
+            $Target -eq 'myTech.Today/autoresearch-win-rtx-scheduled/openai'
+        }
+    }
+
+    It 'rejects an entry tagged for a different Windows SID' {
+        $script:credentialFixture.UserName = 'S-1-5-21-900-800-700-600'
+
+        { Get-ScheduledProviderCredential -ProviderName openai -SchedulerPolicy IdleOnly } |
+            Should -Throw -ExpectedMessage '*matching persistent openai credential*for Windows SID*'
+        $script:credentialFixture.Secret | Should -BeNullOrEmpty
+    }
+
+    It 'rejects a session-only credential' {
+        $script:credentialFixture.Persistence = 1
+
+        { Get-ScheduledProviderCredential -ProviderName openai -SchedulerPolicy IdleOnly } |
+            Should -Throw -ExpectedMessage '*matching persistent openai credential*'
+        $script:credentialFixture.Secret | Should -BeNullOrEmpty
+    }
+
+    It 'rejects cloud credentials with Unattended S4U before reading the store' {
+        { Get-ScheduledProviderCredential -ProviderName openai -SchedulerPolicy Unattended } |
+            Should -Throw -ExpectedMessage '*S4U*network*Interactive or IdleOnly*'
+
+        Should -Invoke Read-WindowsGenericCredential -Times 0 -Exactly -Scope It
+    }
+
+    It 'does not look up a cloud credential for Ollama' {
+        Get-ScheduledProviderCredential -ProviderName ollama -SchedulerPolicy Unattended |
+            Should -BeNullOrEmpty
+
+        Should -Invoke Read-WindowsGenericCredential -Times 0 -Exactly -Scope It
+    }
+}
+
+Describe 'Native Windows Credential Manager reader' -Tag 'Issue02' {
+    It 'reads a unique absent target as missing without creating or exposing a credential' {
+        $target = 'myTech.Today/autoresearch-win-rtx-scheduled/probe-' + [guid]::NewGuid().ToString('N')
+
+        Read-WindowsGenericCredential -Target $target | Should -BeNullOrEmpty
     }
 }
 
@@ -3710,6 +5058,303 @@ Describe 'Launcher ACL hardening' {
     }
 }
 
+Describe 'Run model identity metadata' -Tag 'Issue15' {
+    BeforeEach {
+        $script:RunModelIdentityPreviousState = Get-LaunchFixtureState
+        $script:RunStartRecords = @()
+        $script:Provider = 'ollama'
+        $script:Model = 'issue-15-fixture:latest'
+        $script:OllamaHost = 'http://127.0.0.1:11434'
+    }
+
+    AfterEach {
+        Set-LaunchFixtureState -State $script:RunModelIdentityPreviousState
+    }
+
+    It 'records the selected Ollama tag and immutable digest when metadata exposes one' {
+        Mock Invoke-RestMethod {
+            return [pscustomobject]@{
+                models = @([pscustomobject]@{
+                    name   = $script:Model
+                    model  = $script:Model
+                    digest = ('a' * 64)
+                })
+            }
+        }
+
+        $identity = Get-RunModelIdentityMetadata -ProviderName $script:Provider `
+            -ModelTag $script:Model -OllamaHost $script:OllamaHost
+
+        $identity.schemaVersion | Should -Be 1
+        $identity.status | Should -BeExactly 'resolved'
+        $identity.source | Should -BeExactly 'ollama-api-tags'
+        $identity.id | Should -BeExactly ('a' * 64)
+        $script:Model | Should -BeExactly 'issue-15-fixture:latest'
+        Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
+            $Method -eq 'Get' -and $TimeoutSec -eq 5 -and $Uri.AbsolutePath -eq '/api/tags'
+        }
+    }
+
+    It 'records an explicit unavailable status when the selected Ollama model has no digest' {
+        Mock Invoke-RestMethod {
+            return [pscustomobject]@{
+                models = @([pscustomobject]@{
+                    name  = $script:Model
+                    model = $script:Model
+                })
+            }
+        }
+
+        $identity = Get-RunModelIdentityMetadata -ProviderName $script:Provider `
+            -ModelTag $script:Model -OllamaHost $script:OllamaHost
+
+        $identity.status | Should -BeExactly 'unavailable'
+        $identity.id | Should -BeNullOrEmpty
+        $identity.reason | Should -BeExactly 'digest-not-provided'
+        $script:Model | Should -BeExactly 'issue-15-fixture:latest'
+    }
+
+    It 'marks providers without a launcher identity source as not exposed without making a request' {
+        Mock Invoke-RestMethod { throw 'Unsupported providers must not be queried.' }
+
+        $identity = Get-RunModelIdentityMetadata -ProviderName 'openai' `
+            -ModelTag 'fixture-cloud-model' -OllamaHost $script:OllamaHost
+
+        $identity.status | Should -BeExactly 'not-exposed'
+        $identity.id | Should -BeNullOrEmpty
+        $identity.reason | Should -BeExactly 'provider-identity-not-exposed'
+        Should -Invoke Invoke-RestMethod -Times 0 -Exactly
+    }
+
+    It 'does not expose endpoint or provider errors in identity metadata' {
+        Mock Invoke-RestMethod { throw 'Credentialed endpoints must not be queried.' }
+        $script:OllamaHost = 'https://fixture-user:fixture-secret@127.0.0.1:11434/path?token=fixture-token'
+
+        $identity = Get-RunModelIdentityMetadata -ProviderName $script:Provider `
+            -ModelTag $script:Model -OllamaHost $script:OllamaHost
+
+        $identity.status | Should -BeExactly 'unavailable'
+        $identity.reason | Should -BeExactly 'credentialed-endpoint-not-queried'
+        ($identity | ConvertTo-Json -Compress) | Should -Not -Match 'fixture-secret|fixture-token'
+        Should -Invoke Invoke-RestMethod -Times 0 -Exactly
+    }
+
+    It 'converts an unexpected metadata error to a safe unavailable result' {
+        Mock Invoke-RestMethod { throw 'fixture-secret fixture-prompt-marker' }
+
+        $identity = Get-RunModelIdentityMetadata -ProviderName $script:Provider `
+            -ModelTag $script:Model -OllamaHost $script:OllamaHost
+
+        $identity.status | Should -BeExactly 'unavailable'
+        $identity.id | Should -BeNullOrEmpty
+        $identity.reason | Should -BeExactly 'lookup-failed'
+        ($identity | ConvertTo-Json -Compress) | Should -Not -Match 'fixture-secret|fixture-prompt-marker'
+    }
+
+    It 'records the model tag and digest in a workload start record' {
+        Mock Invoke-RestMethod {
+            return [pscustomobject]@{
+                models = @([pscustomobject]@{
+                    name   = $script:Model
+                    model  = $script:Model
+                    digest = ('b' * 64)
+                })
+            }
+        }
+        Mock Write-Json {
+            $script:RunStartRecords += [pscustomobject]@{
+                Level   = $Level
+                Message = $Message
+                Extra   = $Extra
+            }
+        }
+
+        Write-RunStartMetadata -Message 'Starting workload' -Extra @{
+            repoRoot   = 'C:\fixture\repo'
+            ollamaHost = $script:OllamaHost
+            apiKey     = 'fixture-secret-marker'
+            promptText = 'fixture-prompt-marker'
+        }
+
+        $startRecords = @($script:RunStartRecords | Where-Object { $_.Message -ceq 'Starting workload' })
+        $startRecords | Should -HaveCount 1
+        $startRecords[0].Extra.provider | Should -BeExactly 'ollama'
+        $startRecords[0].Extra.model | Should -BeExactly 'issue-15-fixture:latest'
+        $startRecords[0].Extra.modelIdentity.schemaVersion | Should -Be 1
+        $startRecords[0].Extra.modelIdentity.status | Should -BeExactly 'resolved'
+        $startRecords[0].Extra.modelIdentity.id | Should -BeExactly ('b' * 64)
+        $startRecords[0].Extra.ollamaHost | Should -BeExactly 'http://127.0.0.1:11434'
+        ($script:RunStartRecords | ConvertTo-Json -Compress -Depth 8) | Should -Not -Match 'fixture-secret-marker|fixture-prompt-marker'
+    }
+
+    It 'records an explicit unavailable status and safe warning when no digest is available' {
+        Mock Invoke-RestMethod {
+            return [pscustomobject]@{
+                models = @([pscustomobject]@{
+                    name  = $script:Model
+                    model = $script:Model
+                })
+            }
+        }
+        Mock Write-Json {
+            $script:RunStartRecords += [pscustomobject]@{
+                Level   = $Level
+                Message = $Message
+                Extra   = $Extra
+            }
+        }
+
+        Write-RunStartMetadata -Message 'Starting workload' -Extra @{ runLog = 'fixture-run.jsonl' }
+
+        $startRecord = @($script:RunStartRecords | Where-Object { $_.Message -ceq 'Starting workload' })[0]
+        $startRecord.Extra.model | Should -BeExactly 'issue-15-fixture:latest'
+        $startRecord.Extra.modelIdentity.status | Should -BeExactly 'unavailable'
+        $startRecord.Extra.modelIdentity.id | Should -BeNullOrEmpty
+        $startRecord.Extra.modelIdentity.reason | Should -BeExactly 'digest-not-provided'
+        $warning = @($script:RunStartRecords | Where-Object { $_.Level -ceq 'warn' })[0]
+        $warning.Message | Should -Match 'Check the configured Ollama service and selected model'
+        $warning.Extra.modelIdentityReason | Should -BeExactly 'digest-not-provided'
+    }
+
+    It 'marks unsupported providers in run metadata without requesting provider identity' {
+        $script:Provider = 'openai'
+        $script:Model = 'fixture-cloud-model'
+        Mock Invoke-RestMethod { throw 'Unsupported providers must not be queried.' }
+        Mock Write-Json {
+            $script:RunStartRecords += [pscustomobject]@{
+                Level   = $Level
+                Message = $Message
+                Extra   = $Extra
+            }
+        }
+
+        Write-RunStartMetadata -Message 'Starting workload' -Extra @{ runLog = 'fixture-run.jsonl' }
+
+        $startRecord = @($script:RunStartRecords | Where-Object { $_.Message -ceq 'Starting workload' })[0]
+        $startRecord.Extra.provider | Should -BeExactly 'openai'
+        $startRecord.Extra.model | Should -BeExactly 'fixture-cloud-model'
+        $startRecord.Extra.modelIdentity.status | Should -BeExactly 'not-exposed'
+        $startRecord.Extra.modelIdentity.id | Should -BeNullOrEmpty
+        Should -Invoke Invoke-RestMethod -Times 0 -Exactly
+    }
+
+    It 'keeps pre-identity run logs readable' {
+        $legacyLogPath = Join-Path $TestDrive 'autoresearch-run-legacy.jsonl'
+        [System.IO.File]::WriteAllText($legacyLogPath, '{"msg":"Workload finished","exitCode":0}')
+
+        $metadata = Get-RunLogMetadata -FileInfo (Get-Item -LiteralPath $legacyLogPath)
+
+        $metadata.ExitCode | Should -Be 0
+        $metadata.Outcome | Should -BeExactly 'success'
+    }
+
+    It 'omits endpoint credentials, prompt fields, and private launcher state from start logs' {
+        $script:OllamaHost = 'https://fixture-user:fixture-secret-marker@127.0.0.1:11434/private?token=fixture-token'
+        $script:ApiKey = 'fixture-secret-marker'
+        $script:ProviderApiKeyForAi = 'fixture-secret-marker'
+        $promptText = 'fixture-prompt-marker'
+        Mock Invoke-RestMethod { throw 'Credentialed endpoints must not be queried.' }
+        Mock Write-Json {
+            $script:RunStartRecords += [pscustomobject]@{
+                Level   = $Level
+                Message = $Message
+                Extra   = $Extra
+            }
+        }
+
+        Write-RunStartMetadata -Message 'Starting workload' -Extra @{
+            repoRoot   = 'C:\fixture\repo'
+            ollamaHost = $script:OllamaHost
+            apiKey     = $script:ApiKey
+            promptText = $promptText
+        }
+
+        $serialized = $script:RunStartRecords | ConvertTo-Json -Compress -Depth 8
+        $serialized | Should -Not -Match 'fixture-user|fixture-secret-marker|fixture-token|fixture-prompt-marker'
+        $startRecord = @($script:RunStartRecords | Where-Object { $_.Message -ceq 'Starting workload' })[0]
+        $startRecord.Extra.ollamaHost | Should -BeExactly 'https://127.0.0.1:11434'
+        $startRecord.Extra.modelIdentity.status | Should -BeExactly 'unavailable'
+        Should -Invoke Invoke-RestMethod -Times 0 -Exactly
+    }
+}
+
+Describe 'Invoke-Workload model identity startup' -Tag 'Issue15' {
+    BeforeEach {
+        $script:RunWorkloadPreviousState = Get-LaunchFixtureState
+        $script:RunWorkloadPreviousFunctions = @{}
+        foreach ($name in @('ai-powered', 'uv')) {
+            $script:RunWorkloadPreviousFunctions[$name] = Get-Item -LiteralPath "Function:global:$name" -ErrorAction SilentlyContinue
+        }
+        Set-Item -LiteralPath 'Function:global:ai-powered' -Value {
+            $global:LASTEXITCODE = 0
+            return 'fixture-version'
+        } -Force
+        Set-Item -LiteralPath 'Function:global:uv' -Value {
+            $global:LASTEXITCODE = 0
+            return 0
+        } -Force
+
+        $script:RepoRoot = $TestDrive
+        $script:LogDir = Join-Path $TestDrive 'run-workload-logs'
+        New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null
+        $script:AggregateLog = Join-Path $script:LogDir 'aggregate.jsonl'
+        $script:RunLogPath = $null
+        $script:Provider = 'ollama'
+        $script:Model = 'issue-15-fixture:latest'
+        $script:OllamaHost = 'http://127.0.0.1:11434'
+        $script:SchedulerPolicy = 'Interactive'
+        $script:DebugEnabled = $false
+        $script:RunStartRecords = @()
+
+        Mock Set-WorkloadEnvironment { }
+        Mock Clear-ProviderApiKeyEnvironment { }
+        Mock Invoke-CheckpointRetention { return 0 }
+        Mock Limit-RunLogs { }
+        Mock Invoke-RestMethod {
+            return [pscustomobject]@{
+                models = @([pscustomobject]@{
+                    name   = $script:Model
+                    model  = $script:Model
+                    digest = ('e' * 64)
+                })
+            }
+        }
+        Mock Write-Json {
+            $script:RunStartRecords += [pscustomobject]@{
+                Level   = $Level
+                Message = $Message
+                Extra   = $Extra
+            }
+        }
+    }
+
+    AfterEach {
+        Set-LaunchFixtureState -State $script:RunWorkloadPreviousState
+        foreach ($name in @('ai-powered', 'uv')) {
+            $previous = $script:RunWorkloadPreviousFunctions[$name]
+            if ($null -eq $previous) {
+                Remove-Item -LiteralPath "Function:global:$name" -ErrorAction SilentlyContinue
+            } else {
+                Set-Item -LiteralPath "Function:global:$name" -Value $previous.ScriptBlock -Force
+            }
+        }
+    }
+
+    It 'records the immutable identity before running the existing mocked workload' {
+        $result = Invoke-Workload
+
+        $result | Should -Be 0
+        $startRecord = @($script:RunStartRecords | Where-Object { $_.Message -ceq 'Starting workload' })[0]
+        $startRecord.Extra.provider | Should -BeExactly 'ollama'
+        $startRecord.Extra.model | Should -BeExactly 'issue-15-fixture:latest'
+        $startRecord.Extra.modelIdentity.status | Should -BeExactly 'resolved'
+        $startRecord.Extra.modelIdentity.id | Should -BeExactly ('e' * 64)
+        Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
+            $Method -eq 'Get' -and $TimeoutSec -eq 5 -and $Uri.AbsolutePath -eq '/api/tags'
+        }
+    }
+}
+
 Describe 'Run log retention' {
     BeforeEach {
         $script:previousLaunchScope = Get-LaunchFixtureState
@@ -4064,6 +5709,24 @@ Describe 'Task launch supervisor' {
         Set-LaunchFixtureState -State $script:previousLaunchScope
     }
 
+    It 'maps child exit classes to terminal reasons without scheduler retries' -TestCases @(
+        @{ ExitCode = 0; ExitClass = 'success-or-policy-stop'; TerminalReason = 'child-exit-zero' },
+        @{ ExitCode = 1; ExitClass = 'child-failure'; TerminalReason = 'child-exit-nonzero' },
+        @{ ExitCode = 2; ExitClass = 'already-running'; TerminalReason = 'workload-lock-busy' },
+        @{ ExitCode = 3; ExitClass = 'process-cleanup-failure'; TerminalReason = 'uncontained-process' },
+        @{ ExitCode = 4; ExitClass = 'loop-terminal-failure'; TerminalReason = 'loop-failure-limit-or-no-success-deadline' },
+        @{ ExitCode = 5; ExitClass = 'isolation-failure'; TerminalReason = 'isolation-failure' },
+        @{ ExitCode = 17; ExitClass = 'unexpected-child-exit'; TerminalReason = 'unexpected-exit-code-17' }
+    ) {
+        param($ExitCode, $ExitClass, $TerminalReason)
+
+        $disposition = Get-TaskLaunchExitDisposition -ExitCode $ExitCode
+
+        $disposition.ExitClass | Should -BeExactly $ExitClass
+        $disposition.TerminalReason | Should -BeExactly $TerminalReason
+        $disposition.SchedulerRetryCount | Should -Be 0
+    }
+
     It 'records the child pid and exit code when the child succeeds' {
         $script:startProcessArgs = $null
         Mock Start-Process {
@@ -4094,6 +5757,10 @@ Describe 'Task launch supervisor' {
         $state.status | Should -Be 'succeeded'
         $state.childPid | Should -Be 4242
         $state.childExitCode | Should -Be 0
+        $state.attemptCount | Should -Be 1
+        $state.terminalExitClass | Should -BeExactly 'success-or-policy-stop'
+        $state.terminalReason | Should -BeExactly 'child-exit-zero'
+        $state.schedulerRetryCount | Should -Be 0
         $state.parentPid | Should -Be $PID
         $state.parentCommandLine | Should -Match 'TaskSupervisor'
         $state.parentCommandLine | Should -Not -Match 'super-secret'
@@ -4124,6 +5791,117 @@ Describe 'Task launch supervisor' {
         $state.status | Should -Be 'failed'
         $state.childPid | Should -Be 4243
         $state.childExitCode | Should -Be 7
+        $state.attemptCount | Should -Be 1
+        $state.terminalExitClass | Should -BeExactly 'unexpected-child-exit'
+        $state.terminalReason | Should -BeExactly 'unexpected-exit-code-7'
+        $state.schedulerRetryCount | Should -Be 0
+    }
+
+    It 'records a safe terminal reason when child startup fails' {
+        Mock Start-Process { throw 'simulated child startup failure' }
+
+        $exitCode = Invoke-TaskLaunchSupervisor
+
+        $exitCode | Should -Be 1
+        $state = Get-Content -LiteralPath $script:TaskLaunchStatePath -Raw | ConvertFrom-Json
+        $state.status | Should -BeExactly 'spawn-failed'
+        $state.attemptCount | Should -Be 1
+        $state.terminalExitClass | Should -BeExactly 'child-spawn-failure'
+        $state.terminalReason | Should -BeExactly 'child-spawn-failure'
+        $state.schedulerRetryCount | Should -Be 0
+    }
+
+    It 'hands the matching stored cloud key to a child only through the protected helper' -Tag 'Issue02' {
+        $script:Provider = 'openai'
+        $script:SchedulerPolicy = 'Interactive'
+        $script:ApiKey = $null
+        $script:supervisorLogs = @()
+        $script:supervisorChildArguments = @()
+        $script:supervisorChildCredential = $null
+        $script:supervisorCredential = $null
+        $script:supervisorChildHidden = $false
+        $script:supervisorPassword = [System.Security.SecureString]::new()
+        foreach ($character in 'synthetic-task-supervisor-key'.ToCharArray()) {
+            $script:supervisorPassword.AppendChar($character)
+        }
+        $script:supervisorPassword.MakeReadOnly()
+        Mock Get-ScheduledProviderCredential {
+            $script:supervisorCredential = [pscustomobject]@{
+                Target = 'myTech.Today/autoresearch-win-rtx-scheduled/openai'
+                PrincipalSid = 'S-1-5-21-100-200-300-1001'
+                Persistence = 2
+                Credential = [System.Management.Automation.PSCredential]::new(
+                    'S-1-5-21-100-200-300-1001',
+                    $script:supervisorPassword
+                )
+            }
+            return $script:supervisorCredential
+        }
+        Mock Start-ProtectedApiKeyChild {
+            param(
+                [string]$FilePath,
+                [string[]]$ArgumentList,
+                [string]$WorkingDirectory,
+                [ref]$ApiKeyReference,
+                [string]$PipeEnvironmentVariable,
+                [switch]$Hidden,
+                [scriptblock]$OnProcessStarted
+            )
+            $script:supervisorChildArguments = @($ArgumentList)
+            $script:supervisorChildCredential = [string]$ApiKeyReference.Value
+            $script:supervisorPipeNameVariable = $PipeEnvironmentVariable
+            $script:supervisorChildHidden = [bool]$Hidden
+            & $OnProcessStarted 4244
+            $ApiKeyReference.Value = $null
+            return [pscustomobject]@{ ProcessId = 4244; ExitCode = 0 }
+        }
+        Mock Start-Process { throw 'Cloud credentials must use the protected pipe helper.' }
+        Mock Write-Json {
+            param([string]$Level, [string]$Message, [hashtable]$Extra)
+            $script:supervisorLogs += (ConvertTo-Json -InputObject @{ Level = $Level; Message = $Message; Extra = $Extra } -Depth 10 -Compress)
+        }
+
+        $exitCode = Invoke-TaskLaunchSupervisor
+
+        $exitCode | Should -Be 0
+        $script:supervisorChildCredential | Should -Be 'synthetic-task-supervisor-key'
+        $script:supervisorCredential.Credential | Should -BeNullOrEmpty
+        $script:supervisorChildArguments -join ' ' | Should -Not -Match 'synthetic-task-supervisor-key'
+        $script:supervisorPipeNameVariable | Should -Be 'AUTORESEARCH_API_KEY_PIPE'
+        $script:supervisorChildHidden | Should -BeTrue
+        ($script:supervisorLogs -join "`n") | Should -Not -Match 'synthetic-task-supervisor-key'
+        ($script:supervisorLogs -join "`n") | Should -Match '"attemptCount":1'
+        ($script:supervisorLogs -join "`n") | Should -Match '"terminalReason":"child-exit-zero"'
+        ($script:supervisorLogs -join "`n") | Should -Match '"schedulerRetryCount":0'
+        $stateFileContents = Get-Content -LiteralPath $script:TaskLaunchStatePath -Raw
+        $stateFileContents | Should -Not -Match 'synthetic-task-supervisor-key'
+        $stateFileContents | Should -Match '"attemptCount": 1'
+        $stateFileContents | Should -Match '"schedulerRetryCount": 0'
+        Should -Invoke Start-Process -Times 0 -Exactly -Scope It
+    }
+
+    It 'stops before child startup when the scheduled credential is no longer available' -Tag 'Issue02' {
+        $script:Provider = 'anthropic'
+        $script:SchedulerPolicy = 'IdleOnly'
+        Mock Get-ScheduledProviderCredential {
+            throw 'No matching persistent anthropic credential is available for this Windows SID. Add it in Credential Manager.'
+        }
+        Mock Start-ProtectedApiKeyChild { throw 'The workload child must not start without a credential.' }
+        Mock Start-Process { throw 'The workload child must not start without a credential.' }
+
+        $exitCode = Invoke-TaskLaunchSupervisor
+
+        $exitCode | Should -Be 1
+        $state = Get-Content -LiteralPath $script:TaskLaunchStatePath -Raw | ConvertFrom-Json
+        $state.status | Should -Be 'credential-unavailable'
+        $state.attemptCount | Should -Be 0
+        $state.terminalExitClass | Should -BeExactly 'credential-unavailable'
+        $state.terminalReason | Should -BeExactly 'scheduled-credential-unavailable'
+        $state.schedulerRetryCount | Should -Be 0
+        $state.failure | Should -Match 'Credential Manager'
+        $state.failure | Should -Not -Match 'synthetic'
+        Should -Invoke Start-ProtectedApiKeyChild -Times 0 -Exactly -Scope It
+        Should -Invoke Start-Process -Times 0 -Exactly -Scope It
     }
 }
 
@@ -4414,7 +6192,7 @@ if (-not (Get-Command Invoke-Bootstrap -ErrorAction SilentlyContinue)) {
         $output | Should -Match 'untracked.sentinel'
         $gitLog = Get-Content -LiteralPath $fakeGitLog -Raw
         $gitLog | Should -Match 'status --porcelain'
-        $gitLog | Should -Not -Match '\b(pull|clone)\b'
+        $gitLog | Should -Not -Match '\b(fetch|merge|clone)\b'
         Test-Path -LiteralPath (Join-Path $root 'start-process.log') | Should -BeFalse
         Test-Path -LiteralPath (Join-Path $root 'remove-item.log') | Should -BeFalse
     }
@@ -4444,7 +6222,7 @@ if (-not (Get-Command Invoke-Bootstrap -ErrorAction SilentlyContinue)) {
         $originOutput | Should -Match 'https://wrong.invalid/other.git'
         $gitLog = Get-Content -LiteralPath $fakeGitLog -Raw
         $gitLog | Should -Match 'remote get-url --all origin'
-        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\bpull\b' }).Count | Should -Be 0
+        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\b(fetch|merge)\b' }).Count | Should -Be 0
         Test-Path -LiteralPath (Join-Path $root 'start-process.log') | Should -BeFalse
         Test-Path -LiteralPath (Join-Path $root 'remove-item.log') | Should -BeFalse
     }
@@ -4478,11 +6256,11 @@ if (-not (Get-Command Invoke-Bootstrap -ErrorAction SilentlyContinue)) {
         $observedPathText = ("observed '$repositoryRoot'" -replace '\s+', '').Replace('\', '/')
         $normalizedOutput | Should -Match ([regex]::Escape($expectedPathText))
         $normalizedOutput | Should -Match ([regex]::Escape($observedPathText))
-        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\bpull\b' }).Count | Should -Be 0
+        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\b(fetch|merge)\b' }).Count | Should -Be 0
         Test-Path -LiteralPath (Join-Path $root 'start-process.log') | Should -BeFalse
     }
 
-    It 'refuses an unexpected current branch before pull and launch' {
+    It 'refuses an unexpected current branch before fetch and launch' {
         $root = New-TestRoot 'wrong-branch-bootstrap-refusal'
         $fakeGitLog = Join-Path $root 'git-invocations.log'
         $fakeGitBin = New-FakeGitCommand -Root $root -LogPath $fakeGitLog
@@ -4503,11 +6281,11 @@ if (-not (Get-Command Invoke-Bootstrap -ErrorAction SilentlyContinue)) {
         $output | Should -Match 'current\s+branch\s+does\s+not\s+match'
         $output | Should -Match "Expected 'main'"
         $output | Should -Match 'feature/issue-10-test'
-        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\bpull\b' }).Count | Should -Be 0
+        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\b(fetch|merge)\b' }).Count | Should -Be 0
         Test-Path -LiteralPath (Join-Path $root 'start-process.log') | Should -BeFalse
     }
 
-    It 'refuses a detached canonical checkout before pull and launch' {
+    It 'refuses a detached canonical checkout before fetch and launch' {
         $root = New-TestRoot 'detached-bootstrap-refusal'
         $fakeGitLog = Join-Path $root 'git-invocations.log'
         $fakeGitBin = New-FakeGitCommand -Root $root -LogPath $fakeGitLog
@@ -4528,7 +6306,7 @@ if (-not (Get-Command Invoke-Bootstrap -ErrorAction SilentlyContinue)) {
         $output | Should -Match 'current\s+branch\s+does\s+not\s+match'
         $output | Should -Match "Expected 'main'"
         $output | Should -Match "'HEAD'"
-        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\bpull\b' }).Count | Should -Be 0
+        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\b(fetch|merge)\b' }).Count | Should -Be 0
         Test-Path -LiteralPath (Join-Path $root 'start-process.log') | Should -BeFalse
     }
 
@@ -4546,20 +6324,23 @@ if (-not (Get-Command Invoke-Bootstrap -ErrorAction SilentlyContinue)) {
 
         $trackedBefore = Get-Content -LiteralPath $repoFiles.TrackedPath -Raw
         $ignoredBefore = Get-Content -LiteralPath $repoFiles.IgnoredPath -Raw
-        $result = Invoke-BootstrapTestFixture -ScriptPath $scriptCopy -CanonicalRepo $canonicalRepo -GitBin $fakeGitBin -Root $root -RepoUrl $repoUrl -ChildExitCode 37 -ForwardArgs @('-NoGui', '--custom', 'value with spaces')
+        $bootstrapRevision = (& git.exe -C $canonicalRepo rev-parse --verify 'HEAD^{commit}').Trim()
+        $result = Invoke-BootstrapTestFixture -ScriptPath $scriptCopy -CanonicalRepo $canonicalRepo -GitBin $fakeGitBin -Root $root -RepoUrl $repoUrl `
+            -BootstrapRevision $bootstrapRevision -ChildExitCode 37 -ForwardArgs @('-NoGui', '--custom', 'value with spaces')
 
         $result.ExitCode | Should -Be 37
         (Get-Content -LiteralPath $repoFiles.TrackedPath -Raw) | Should -BeExactly $trackedBefore
         (Get-Content -LiteralPath $repoFiles.IgnoredPath -Raw) | Should -BeExactly $ignoredBefore
-        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\bpull --ff-only origin main$' }) | Should -HaveCount 1
+        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\bfetch --no-tags --no-recurse-submodules origin main$' }) | Should -HaveCount 1
         @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match 'rev-parse --show-toplevel$' }) | Should -HaveCount 1
         @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match 'rev-parse --abbrev-ref HEAD$' }) | Should -HaveCount 1
+        (& git.exe -C $canonicalRepo rev-parse --verify refs/autoresearch/bootstrap/known-good).Trim() | Should -BeExactly $bootstrapRevision
         @((Get-Content -LiteralPath (Join-Path $root 'start-process.log'))).Count | Should -Be 1
         (Get-Content -LiteralPath (Join-Path $root 'start-process.log') -Raw) | Should -Match '-NoGui\|--custom\|value with spaces'
         Test-Path -LiteralPath (Join-Path $root 'remove-item.log') | Should -BeFalse
     }
 
-    It 'keeps the clean canonical tree when the mocked fast-forward update fails' {
+    It 'keeps the clean canonical tree when the mocked fetch fails' {
         $root = New-TestRoot 'failed-clean-bootstrap-update'
         $fakeGitLog = Join-Path $root 'git-invocations.log'
         $fakeGitBin = New-FakeGitCommand -Root $root -LogPath $fakeGitLog
@@ -4573,17 +6354,131 @@ if (-not (Get-Command Invoke-Bootstrap -ErrorAction SilentlyContinue)) {
 
         $trackedBefore = Get-Content -LiteralPath $repoFiles.TrackedPath -Raw
         $ignoredBefore = Get-Content -LiteralPath $repoFiles.IgnoredPath -Raw
-        $result = Invoke-BootstrapTestFixture -ScriptPath $scriptCopy -CanonicalRepo $canonicalRepo -GitBin $fakeGitBin -Root $root -RepoUrl $repoUrl -PullExitCode 82
+        $result = Invoke-BootstrapTestFixture -ScriptPath $scriptCopy -CanonicalRepo $canonicalRepo -GitBin $fakeGitBin -Root $root -RepoUrl $repoUrl -FetchExitCode 82
 
         $result.ExitCode | Should -Not -Be 0
         $output = $result.Output -join [Environment]::NewLine
-        $output | Should -Match 'git pull --ff-only failed'
+        $output | Should -Match 'git fetch origin main failed'
         $output | Should -Match 'exit 82'
         (Get-Content -LiteralPath $repoFiles.TrackedPath -Raw) | Should -BeExactly $trackedBefore
         (Get-Content -LiteralPath $repoFiles.IgnoredPath -Raw) | Should -BeExactly $ignoredBefore
-        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\bpull --ff-only origin main$' }) | Should -HaveCount 1
+        @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\bfetch --no-tags --no-recurse-submodules origin main$' }) | Should -HaveCount 1
         Test-Path -LiteralPath (Join-Path $root 'start-process.log') | Should -BeFalse
         Test-Path -LiteralPath (Join-Path $root 'remove-item.log') | Should -BeFalse
+    }
+
+    It 'blocks a moved origin main until its exact full SHA is pinned' {
+        $root = New-TestRoot 'moved-main-bootstrap-pin'
+        try {
+            $fakeGitLog = Join-Path $root 'git-invocations.log'
+            $fakeGitBin = New-FakeGitCommand -Root $root -LogPath $fakeGitLog
+            $fixture = New-LocalBootstrapGitFixture -Root $root
+            $checkout = Join-Path $root 'checkout'
+            New-Item -ItemType Directory -Path $checkout -Force | Out-Null
+            $scriptCopy = Join-Path $checkout 'launch.ps1'
+            Copy-Item -LiteralPath $scriptPath -Destination $scriptCopy
+
+            $unapproved = Invoke-BootstrapTestFixture -ScriptPath $scriptCopy -CanonicalRepo $fixture.Canonical `
+                -GitBin $fakeGitBin -Root $root -RepoUrl $fixture.Remote -UseLocalGit `
+                -BootstrapRevision $fixture.PriorRevision
+            $unapproved.ExitCode | Should -Not -Be 0
+            $unapprovedOutput = $unapproved.Output -join "`n"
+            $unapprovedOutput | Should -Match ([regex]::Escape($fixture.PriorRevision))
+            $unapprovedOutput | Should -Match ([regex]::Escape($fixture.TargetRevision))
+            $unapprovedOutput | Should -Match 'does not match origin/main'
+            (& git.exe -C $fixture.Canonical rev-parse --verify 'HEAD^{commit}').Trim() | Should -BeExactly $fixture.PriorRevision
+            (Get-Content -LiteralPath $fixture.TrackedPath -Raw) | Should -Match 'tracked baseline'
+            Test-Path -LiteralPath (Join-Path $root 'start-process.log') | Should -BeFalse
+            @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\bmerge\b' }) | Should -HaveCount 0
+
+            $approved = Invoke-BootstrapTestFixture -ScriptPath $scriptCopy -CanonicalRepo $fixture.Canonical `
+                -GitBin $fakeGitBin -Root $root -RepoUrl $fixture.Remote -UseLocalGit `
+                -BootstrapRevision $fixture.TargetRevision -ChildExitCode 23 `
+                -ForwardArgs @('-NoGui', '--fixture', 'value with spaces')
+            $approved.ExitCode | Should -Be 23
+            (& git.exe -C $fixture.Canonical rev-parse --verify 'HEAD^{commit}').Trim() | Should -BeExactly $fixture.TargetRevision
+            (& git.exe -C $fixture.Canonical rev-parse --verify refs/autoresearch/bootstrap/known-good).Trim() | Should -BeExactly $fixture.PriorRevision
+            (Get-Content -LiteralPath $fixture.TrackedPath -Raw) | Should -Match 'target revision content'
+            @((Get-Content -LiteralPath (Join-Path $root 'start-process.log'))).Count | Should -Be 1
+            (Get-Content -LiteralPath (Join-Path $root 'start-process.log') -Raw) | Should -Match '-NoGui\|--fixture\|value with spaces'
+        } finally {
+            Remove-TestRoot -Path $root
+        }
+    }
+
+    It 'retains the prior revision and rolls back an update that fails after applying' {
+        $root = New-TestRoot 'bootstrap-update-rollback'
+        try {
+            $fakeGitLog = Join-Path $root 'git-invocations.log'
+            $fakeGitBin = New-FakeGitCommand -Root $root -LogPath $fakeGitLog
+            $fixture = New-LocalBootstrapGitFixture -Root $root
+            $checkout = Join-Path $root 'checkout'
+            New-Item -ItemType Directory -Path $checkout -Force | Out-Null
+            $scriptCopy = Join-Path $checkout 'launch.ps1'
+            Copy-Item -LiteralPath $scriptPath -Destination $scriptCopy
+
+            $result = Invoke-BootstrapTestFixture -ScriptPath $scriptCopy -CanonicalRepo $fixture.Canonical `
+                -GitBin $fakeGitBin -Root $root -RepoUrl $fixture.Remote -UseLocalGit `
+                -BootstrapRevision $fixture.TargetRevision -FailMergeAfterApply
+
+            $result.ExitCode | Should -Not -Be 0
+            $output = $result.Output -join "`n"
+            $output | Should -Match 'Restored prior\s+commit'
+            $output | Should -Match ([regex]::Escape($fixture.PriorRevision))
+            (& git.exe -C $fixture.Canonical rev-parse --verify 'HEAD^{commit}').Trim() | Should -BeExactly $fixture.PriorRevision
+            (& git.exe -C $fixture.Canonical rev-parse --verify refs/autoresearch/bootstrap/known-good).Trim() | Should -BeExactly $fixture.PriorRevision
+            (Get-Content -LiteralPath $fixture.TrackedPath -Raw) | Should -Match 'tracked baseline'
+            Test-Path -LiteralPath (Join-Path $root 'start-process.log') | Should -BeFalse
+            @((Get-Content -LiteralPath $fakeGitLog) | Where-Object { $_ -match '\breset --hard' }) | Should -HaveCount 1
+        } finally {
+            Remove-TestRoot -Path $root
+        }
+    }
+
+    It 'clones without checking out an unpinned main revision' {
+        $root = New-TestRoot 'bootstrap-first-clone-pin'
+        try {
+            $fakeGitLog = Join-Path $root 'git-invocations.log'
+            $fakeGitBin = New-FakeGitCommand -Root $root -LogPath $fakeGitLog
+            $fixture = New-LocalBootstrapGitFixture -Root $root
+            $newCanonical = Join-Path $root 'first-install'
+            $checkout = Join-Path $root 'checkout'
+            New-Item -ItemType Directory -Path $checkout -Force | Out-Null
+            $scriptCopy = Join-Path $checkout 'launch.ps1'
+            Copy-Item -LiteralPath $scriptPath -Destination $scriptCopy
+
+            $missingPin = Invoke-BootstrapTestFixture -ScriptPath $scriptCopy -CanonicalRepo $newCanonical `
+                -GitBin $fakeGitBin -Root $root -RepoUrl $fixture.Remote -UseLocalGit -AllowClone `
+                -BootstrapRevision ''
+            $missingPin.ExitCode | Should -Not -Be 0
+            ($missingPin.Output -join "`n") | Should -Match 'expected a full reviewed commit SHA'
+            ($missingPin.Output -join "`n") | Should -Match ([regex]::Escape($fixture.TargetRevision))
+            Test-Path -LiteralPath (Join-Path $newCanonical 'scripts\launch.ps1') | Should -BeFalse
+            Test-Path -LiteralPath (Join-Path $root 'start-process.log') | Should -BeFalse
+
+            $unapproved = Invoke-BootstrapTestFixture -ScriptPath $scriptCopy -CanonicalRepo $newCanonical `
+                -GitBin $fakeGitBin -Root $root -RepoUrl $fixture.Remote -UseLocalGit -AllowClone `
+                -BootstrapRevision $fixture.PriorRevision
+            $unapproved.ExitCode | Should -Not -Be 0
+            $unapprovedOutput = $unapproved.Output -join "`n"
+            $unapprovedOutput | Should -Match ([regex]::Escape($fixture.TargetRevision))
+            Test-Path -LiteralPath (Join-Path $newCanonical 'scripts\launch.ps1') | Should -BeFalse
+            (& git.exe -C $newCanonical config --local --get autoresearch.bootstrapPendingRevisionApproval).Trim() | Should -BeExactly 'true'
+            Test-Path -LiteralPath (Join-Path $root 'start-process.log') | Should -BeFalse
+
+            $approved = Invoke-BootstrapTestFixture -ScriptPath $scriptCopy -CanonicalRepo $newCanonical `
+                -GitBin $fakeGitBin -Root $root -RepoUrl $fixture.Remote -UseLocalGit -AllowClone `
+                -BootstrapRevision $fixture.TargetRevision -ChildExitCode 19
+            if ($approved.ExitCode -ne 19) {
+                throw "Expected the approved initial clone to return child exit 19, got $($approved.ExitCode). Output: $($approved.Output -join "`n")"
+            }
+            Test-Path -LiteralPath (Join-Path $newCanonical 'scripts\launch.ps1') | Should -BeTrue
+            (& git.exe -C $newCanonical rev-parse --verify 'HEAD^{commit}').Trim() | Should -BeExactly $fixture.TargetRevision
+            (& git.exe -C $newCanonical config --local --get autoresearch.bootstrapPendingRevisionApproval 2>$null) | Should -BeNullOrEmpty
+            @((Get-Content -LiteralPath (Join-Path $root 'start-process.log'))).Count | Should -Be 1
+        } finally {
+            Remove-TestRoot -Path $root
+        }
     }
 
     It 'skips bootstrap when -NoBootstrap is used and still reaches local entry points' {
@@ -4594,6 +6489,7 @@ if (-not (Get-Command Invoke-Bootstrap -ErrorAction SilentlyContinue)) {
         New-Item -ItemType Directory -Path $checkout -Force | Out-Null
         $scriptCopy = Join-Path $checkout 'launch.ps1'
         Copy-Item -LiteralPath $scriptPath -Destination $scriptCopy
+        $logDir = Join-Path $root 'logs'
 $command = @"
 `$ErrorActionPreference = 'Stop'
 function Get-ScheduledTask {
@@ -4611,7 +6507,7 @@ function Unregister-ScheduledTask {
         [string]`$TaskName
     )
 }
-& $(ConvertTo-SingleQuotedLiteral $scriptCopy) -NoBootstrap -Debug -Unregister
+& $(ConvertTo-SingleQuotedLiteral $scriptCopy) -NoBootstrap -Debug -Unregister -LogDir $(ConvertTo-SingleQuotedLiteral $logDir)
 "@
         $result = Invoke-PowershellCommandForTest -Command $command -Environment @{ HOMEDRIVE = $root; PATH = "$fakeGitBin;$env:PATH" }
         $result.ExitCode | Should -Be 0
@@ -4658,6 +6554,290 @@ function Install-Module {
         $output | Should -Match 'Available Pester versions before bootstrap: 4\.10\.0'
         $output | Should -Match 'Install-Module Pester -Scope CurrentUser -RequiredVersion 5\.0\.0 -Force -AllowClobber'
         $output | Should -Match 'simulated install failure'
+    }
+}
+
+Describe 'Protected API-key bootstrap handoff' {
+    It 'omits the API key while preserving non-secret relaunch argument order' {
+        $syntheticCredential = 'synthetic-forwarding-credential-only'
+        $boundArguments = [ordered]@{
+            Provider = 'openai'
+            Model = 'gpt-test-model'
+            ApiKey = $syntheticCredential
+            AzureDeployment = 'test-deployment'
+            NoGui = [System.Management.Automation.SwitchParameter]::new($true)
+        }
+
+        $forwardArguments = ConvertTo-ForwardArgs -Bound $boundArguments
+
+        ($forwardArguments -join [char]0) | Should -BeExactly (
+            ('-Provider' + [char]0 + 'openai' + [char]0 + '-Model' + [char]0 + 'gpt-test-model' + [char]0 +
+             '-AzureDeployment' + [char]0 + 'test-deployment' + [char]0 + '-NoGui')
+        )
+        (Format-CommandLineArgumentList -Arguments $forwardArguments) | Should -Not -Match ([regex]::Escape($syntheticCredential))
+    }
+
+    It 'quotes Windows child arguments without changing values that contain spaces' {
+        $arguments = @('-Provider', 'openai', '-Model', 'test model', '-Description', 'a "quoted" value')
+
+        $formatted = Format-WindowsProcessArguments -Arguments $arguments
+
+        $formatted | Should -BeExactly '"-Provider" "openai" "-Model" "test model" "-Description" "a \"quoted\" value"'
+    }
+
+    It 'creates a named pipe ACL limited to the current Windows user' {
+        $handoff = New-ProtectedApiKeyPipe
+        try {
+            $handoff.Name | Should -Match '^autoresearch-api-[0-9a-f]{32}$'
+            $rules = @($handoff.Security.GetAccessRules(
+                $true,
+                $true,
+                [System.Security.Principal.SecurityIdentifier]
+            ))
+            $rules | Should -HaveCount 1
+            $rules[0].IdentityReference.Value | Should -BeExactly ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+            $rules[0].AccessControlType | Should -Be ([System.Security.AccessControl.AccessControlType]::Allow)
+        } finally {
+            if ($null -ne $handoff.Stream) { $handoff.Stream.Dispose() }
+        }
+    }
+
+    It 'rejects an oversized payload length before reading credential bytes' {
+        $root = New-TestRoot 'protected-api-key-oversized-payload'
+        $childPath = Join-Path $root 'oversized-payload-child.ps1'
+        $launchAst = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
+        $receiveFunction = $launchAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Receive-ProtectedApiKey'
+        }, $true)
+        $receiveFunction | Should -Not -BeNullOrEmpty
+
+        $childContent = @'
+param([Parameter(Mandatory)][string]$ResultPath)
+'@
+        $childContent += "`r`n" + $receiveFunction.Extent.Text + @'
+
+$pipeVariable = 'AUTORESEARCH_API_KEY_PIPE'
+$pipeName = [Environment]::GetEnvironmentVariable($pipeVariable, 'Process')
+[Environment]::SetEnvironmentVariable($pipeVariable, $null, 'Process')
+$message = $null
+try {
+    [void](Receive-ProtectedApiKey -PipeName $pipeName -ConnectTimeoutMilliseconds 5000)
+    $message = 'The receiver unexpectedly accepted an oversized payload.'
+} catch {
+    $message = $_.Exception.Message
+} finally {
+    [System.IO.File]::WriteAllText($ResultPath, [string]$message)
+}
+exit 0
+'@
+        Set-Content -LiteralPath $childPath -Value $childContent -Encoding UTF8
+
+        $handoff = New-ProtectedApiKeyPipe
+        $childProcess = $null
+        $writer = $null
+        try {
+            $shellPath = (Get-Process -Id $PID).Path
+            $childProcess = Start-ProtectedApiKeyProcess -FilePath $shellPath -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $childPath,
+                '-ResultPath', (Join-Path $root 'receiver-result.txt')
+            ) -PipeName $handoff.Name -PipeEnvironmentVariable 'AUTORESEARCH_API_KEY_PIPE'
+
+            $connectionTask = $handoff.Stream.WaitForConnectionAsync()
+            $connectionTask.Wait(5000) | Should -BeTrue
+            $writer = New-Object System.IO.BinaryWriter($handoff.Stream, (New-Object System.Text.UTF8Encoding($false)), $true)
+            $writer.Write([int]65537)
+            $writer.Flush()
+
+            $childProcess.WaitForExit(5000) | Should -BeTrue
+            $childProcess.ExitCode | Should -Be 0
+            (Get-Content -LiteralPath (Join-Path $root 'receiver-result.txt') -Raw) |
+                Should -BeExactly 'The protected API-key handoff could not be read or approved.'
+        } finally {
+            if ($null -ne $writer) { $writer.Dispose() }
+            if ($null -ne $childProcess -and -not $childProcess.HasExited) {
+                $childProcess.Kill()
+                $childProcess.WaitForExit()
+            }
+            if ($null -ne $handoff.Stream) { $handoff.Stream.Dispose() }
+        }
+    }
+
+    It 'delivers a synthetic key to a disposable child once without exposing it in either command line or logs' {
+        $root = New-TestRoot 'protected-api-key-handoff'
+        $childPath = Join-Path $root 'protected-child.ps1'
+        $launchAst = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
+        $receiveFunction = $launchAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Receive-ProtectedApiKey'
+        }, $true)
+        $receiveFunction | Should -Not -BeNullOrEmpty
+
+        $childContent = @'
+param(
+    [Parameter(Mandatory)][string]$ExpectedHash,
+    [Parameter(Mandatory)][string]$ResultPath,
+    [Parameter(Mandatory)][string]$LogPath,
+    [string]$NonSecretValue,
+    [int]$ChildExitCode = 0
+)
+'@
+        $childContent += "`r`n" + $receiveFunction.Extent.Text + @'
+
+$pipeVariable = 'AUTORESEARCH_API_KEY_PIPE'
+$pipeName = [Environment]::GetEnvironmentVariable($pipeVariable, 'Process')
+[Environment]::SetEnvironmentVariable($pipeVariable, $null, 'Process')
+$locatorClearedBeforeStartup = [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($pipeVariable, 'Process'))
+$credential = Receive-ProtectedApiKey -PipeName $pipeName
+$providerStartCount = 0
+function Start-ProviderFixture {
+    param([string]$Value, [string]$Expected)
+    $script:providerStartCount++
+    $valueBytes = [Text.Encoding]::UTF8.GetBytes($Value)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $actual = [BitConverter]::ToString($sha.ComputeHash($valueBytes)).Replace('-', '').ToLowerInvariant()
+        return $actual -ceq $Expected
+    } finally {
+        [Array]::Clear($valueBytes, 0, $valueBytes.Length)
+        $sha.Dispose()
+    }
+}
+$providerReceivedCredential = Start-ProviderFixture -Value $credential -Expected $ExpectedHash
+$credential = $null
+$credentialClearedAfterStartup = [string]::IsNullOrEmpty($credential)
+$processInfo = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $PID)
+$state = [ordered]@{
+    providerReceivedCredential = $providerReceivedCredential
+    providerStartCount = $providerStartCount
+    locatorClearedBeforeStartup = $locatorClearedBeforeStartup
+    locatorClearedAfterStartup = [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($pipeVariable, 'Process'))
+    credentialClearedAfterStartup = $credentialClearedAfterStartup
+    nonSecretValue = $NonSecretValue
+    commandLine = $processInfo.CommandLine
+}
+[System.IO.File]::WriteAllText($ResultPath, ($state | ConvertTo-Json -Compress))
+[System.IO.File]::WriteAllText($LogPath, '{"message":"provider startup complete"}')
+exit $ChildExitCode
+'@
+        Set-Content -LiteralPath $childPath -Value $childContent -Encoding UTF8
+
+        $syntheticCredential = 'synthetic-handoff-credential-only-5cb6a8'
+        $keyBytes = [Text.Encoding]::UTF8.GetBytes($syntheticCredential)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $expectedHash = [BitConverter]::ToString($sha.ComputeHash($keyBytes)).Replace('-', '').ToLowerInvariant()
+        } finally {
+            [Array]::Clear($keyBytes, 0, $keyBytes.Length)
+            $sha.Dispose()
+        }
+
+        $shellPath = (Get-Process -Id $PID).Path
+        $originalPipeLocator = [Environment]::GetEnvironmentVariable('AUTORESEARCH_API_KEY_PIPE', 'Process')
+        [Environment]::SetEnvironmentVariable('AUTORESEARCH_API_KEY_PIPE', 'existing-parent-value', 'Process')
+        try {
+            $parentCommandLine = Get-CurrentProcessCommandLine
+            $parentCommandLine | Should -Not -Match ([regex]::Escape($syntheticCredential))
+
+            foreach ($childExitCode in @(0, 19)) {
+                $resultPath = Join-Path $root ("child-result-$childExitCode.json")
+                $logPath = Join-Path $root ("child-log-$childExitCode.jsonl")
+                $arguments = @(
+                    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $childPath,
+                    '-ExpectedHash', $expectedHash,
+                    '-ResultPath', $resultPath,
+                    '-LogPath', $logPath,
+                    '-NonSecretValue', 'non-secret option with spaces',
+                    '-ChildExitCode', [string]$childExitCode
+                )
+
+                $apiKeyForChild = $syntheticCredential
+                $childResult = Start-ProtectedApiKeyChild -FilePath $shellPath -ArgumentList $arguments `
+                    -ApiKeyReference ([ref]$apiKeyForChild) -PipeEnvironmentVariable 'AUTORESEARCH_API_KEY_PIPE' -Hidden
+                $childResult.ExitCode | Should -Be $childExitCode
+                $apiKeyForChild | Should -BeNullOrEmpty
+                [Environment]::GetEnvironmentVariable('AUTORESEARCH_API_KEY_PIPE', 'Process') | Should -BeExactly 'existing-parent-value'
+                $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+                $result.providerReceivedCredential | Should -BeTrue
+                $result.providerStartCount | Should -Be 1
+                $result.locatorClearedBeforeStartup | Should -BeTrue
+                $result.locatorClearedAfterStartup | Should -BeTrue
+                $result.credentialClearedAfterStartup | Should -BeTrue
+                $result.nonSecretValue | Should -BeExactly 'non-secret option with spaces'
+                $result.commandLine | Should -Not -Match ([regex]::Escape($syntheticCredential))
+                $result.commandLine | Should -Not -Match 'autoresearch-api-[0-9a-f]{32}'
+                (Get-Content -LiteralPath $logPath -Raw) | Should -Not -Match ([regex]::Escape($syntheticCredential))
+            }
+        } finally {
+            [Environment]::SetEnvironmentVariable('AUTORESEARCH_API_KEY_PIPE', $originalPipeLocator, 'Process')
+        }
+    }
+
+    It 'fails closed when protected storage is unavailable and starts no child' {
+        Mock New-ProtectedApiKeyPipe { throw 'simulated secure pipe creation failure' }
+        Mock Start-ProtectedApiKeyProcess { throw 'A child process must not start when secure pipe creation fails.' }
+
+        $message = $null
+        $apiKeyForChild = 'synthetic-unavailable-storage-credential'
+        try {
+            Start-ProtectedApiKeyChild -FilePath 'powershell.exe' -ArgumentList @('-NoProfile') `
+                -ApiKeyReference ([ref]$apiKeyForChild) -PipeEnvironmentVariable 'AUTORESEARCH_API_KEY_PIPE'
+        } catch {
+            $message = $_.Exception.Message
+        }
+
+        $message | Should -Match 'Protected API-key handoff failed before provider startup'
+        $message | Should -Not -Match 'synthetic-unavailable-storage-credential'
+        $apiKeyForChild | Should -BeNullOrEmpty
+        Should -Invoke Start-ProtectedApiKeyProcess -Times 0 -Exactly -Scope It
+    }
+
+    It 'preserves the parent pipe locator and disposes the pipe if child startup fails' {
+        $handoff = New-ProtectedApiKeyPipe
+        $script:startupFailureHandoff = $handoff
+        Mock New-ProtectedApiKeyPipe { return $script:startupFailureHandoff }
+        Mock Start-ProtectedApiKeyProcess { throw 'simulated unexpected process-start failure' }
+        $originalPipeLocator = [Environment]::GetEnvironmentVariable('AUTORESEARCH_API_KEY_PIPE', 'Process')
+        [Environment]::SetEnvironmentVariable('AUTORESEARCH_API_KEY_PIPE', 'existing-parent-value', 'Process')
+        try {
+            $message = $null
+            $apiKeyForChild = 'synthetic-start-failure-credential'
+            try {
+                Start-ProtectedApiKeyChild -FilePath 'powershell.exe' -ArgumentList @('-NoProfile') `
+                    -ApiKeyReference ([ref]$apiKeyForChild) -PipeEnvironmentVariable 'AUTORESEARCH_API_KEY_PIPE'
+            } catch {
+                $message = $_.Exception.Message
+            }
+
+            $message | Should -Match 'Protected API-key handoff failed before provider startup'
+            $message | Should -Not -Match 'synthetic-start-failure-credential'
+            $apiKeyForChild | Should -BeNullOrEmpty
+            [Environment]::GetEnvironmentVariable('AUTORESEARCH_API_KEY_PIPE', 'Process') | Should -BeExactly 'existing-parent-value'
+            $disposeException = $null
+            try { $handoff.Stream.WriteByte(0) } catch { $disposeException = $_.Exception.InnerException }
+            $disposeException | Should -Not -BeNullOrEmpty
+            $disposeException.GetType().FullName | Should -BeExactly 'System.ObjectDisposedException'
+            Should -Invoke Start-ProtectedApiKeyProcess -Times 1 -Exactly -Scope It
+        } finally {
+            [Environment]::SetEnvironmentVariable('AUTORESEARCH_API_KEY_PIPE', $originalPipeLocator, 'Process')
+            if ($null -ne $handoff.Stream) { $handoff.Stream.Dispose() }
+            $script:startupFailureHandoff = $null
+        }
+    }
+
+    It 'moves the key into provider startup state and clears the launcher parameter' {
+        $syntheticCredential = 'synthetic-provider-startup-credential-only'
+        $script:Provider = 'openai'
+        $script:ApiKey = $syntheticCredential
+        Clear-ProviderApiKeyEnvironment
+
+        Set-WorkloadEnvironment
+
+        $script:ApiKey | Should -BeNullOrEmpty
+        $script:ProviderApiKeyForAi | Should -BeExactly $syntheticCredential
+        [Environment]::GetEnvironmentVariable('OPENAI_API_KEY', 'Process') | Should -BeNullOrEmpty
     }
 }
 
@@ -4739,5 +6919,251 @@ AZURE_OPENAI_API_KEY=local-secret
         $result = Invoke-ProviderVerificationForTest -Root $root
         $result.ExitCode | Should -Be 0
         ($result.Output -join "`n") | Should -Match 'Provider verification passed'
+    }
+}
+
+Describe 'Aggregate log rotation' {
+    BeforeEach {
+        $script:previousLaunchScope = Get-LaunchFixtureState
+        $root = New-TestRoot 'aggregate-log-rotation'
+        $script:LogDir = Join-Path $root 'logs'
+        New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null
+        $script:AggregateLog = Join-Path $script:LogDir 'autoresearch.jsonl'
+        $script:RunLogPath = Join-Path $script:LogDir 'synthetic-run.jsonl'
+        $script:AggregateLogMaxBytes = 2048
+        $script:AggregateLogArchiveRetentionCount = 2
+        $script:AggregateLogMutexWaitMilliseconds = 5000
+        $script:DebugEnabled = $false
+        $script:LauncherAclFailure = $null
+        $script:LauncherAclStatus = @{}
+
+        Mock Ensure-LauncherDirectoryAcl {
+            return [pscustomobject]@{
+                Path = $Path; IsHardened = $true; Status = 'Verified'
+                FailureOperation = $null; Reason = $null
+            }
+        }
+        Mock Write-Host { }
+    }
+
+    AfterEach {
+        Set-LaunchFixtureState -State $script:previousLaunchScope
+    }
+
+    It 'bounds aggregate bytes, keeps newest records, and retains valid JSONL' {
+        for ($sequence = 1; $sequence -le 40; $sequence++) {
+            Write-Json -Level debug -Message ("synthetic rotation record $sequence " + ('x' * 180)) -Extra @{
+                sequence = $sequence
+            }
+        }
+
+        $archives = @(Get-AggregateLogArchivePaths -AggregateLogPath $script:AggregateLog)
+        $segments = @((Get-Item -LiteralPath $script:AggregateLog)) + @($archives)
+        $totalBytes = [long]0
+        $parsed = @(
+            foreach ($segment in $segments) {
+                $totalBytes += [long]$segment.Length
+                foreach ($line in (Get-Content -LiteralPath $segment.FullName)) {
+                    if (-not [string]::IsNullOrWhiteSpace($line)) {
+                        $line | ConvertFrom-Json -ErrorAction Stop
+                    }
+                }
+            }
+        )
+
+        $archives.Count | Should -BeLessOrEqual $script:AggregateLogArchiveRetentionCount
+        (Get-Item -LiteralPath $script:AggregateLog).Length | Should -BeLessOrEqual $script:AggregateLogMaxBytes
+        $totalBytes | Should -BeLessOrEqual ($script:AggregateLogMaxBytes * ($script:AggregateLogArchiveRetentionCount + 1))
+        $parsed | Where-Object {
+            $sequenceProperty = $_.PSObject.Properties['sequence']
+            $null -ne $sequenceProperty -and $sequenceProperty.Value -eq 40
+        } | Should -Not -BeNullOrEmpty
+        $lastActiveRecord = (Get-Content -LiteralPath $script:AggregateLog | Select-Object -Last 1) | ConvertFrom-Json
+        $lastActiveRecord.sequence | Should -Be 40
+        $parsed | Where-Object { $null -ne $_.PSObject.Properties['rotation'] } | Should -Not -BeNullOrEmpty
+        $parsed | Where-Object {
+            $retentionProperty = $_.PSObject.Properties['retention']
+            $null -ne $retentionProperty -and $retentionProperty.Value.phase -eq 'completed'
+        } | Should -Not -BeNullOrEmpty
+
+        $runRecords = @(Get-Content -LiteralPath $script:RunLogPath | ForEach-Object { $_ | ConvertFrom-Json })
+        $runRecords | Should -HaveCount 40
+        $runRecords[0].sequence | Should -Be 1
+        $runRecords[-1].sequence | Should -Be 40
+    }
+
+    It 'preserves the only existing aggregate copy when the handoff fails' {
+        $script:AggregateLogMaxBytes = 2048
+        $seedLines = New-Object System.Collections.Generic.List[string]
+        $seedBytes = 0
+        $seedSequence = 0
+        while ($seedBytes -lt 1450) {
+            $seedSequence++
+            $seed = [ordered]@{
+                ts = [datetime]::UtcNow.ToString('o')
+                level = 'debug'
+                msg = "synthetic prior record $seedSequence " + ('p' * 150)
+            }
+            $seedLine = $seed | ConvertTo-Json -Compress
+            $seedLines.Add($seedLine) | Out-Null
+            $seedBytes += [System.Text.Encoding]::UTF8.GetByteCount($seedLine + [Environment]::NewLine)
+        }
+        $triggerMessage = 'synthetic handoff trigger ' + ('t' * 700)
+        $trigger = [ordered]@{ ts = [datetime]::UtcNow.ToString('o'); level = 'debug'; msg = $triggerMessage }
+        $triggerBytes = [System.Text.Encoding]::UTF8.GetByteCount(($trigger | ConvertTo-Json -Compress) + [Environment]::NewLine)
+        ($seedBytes + $triggerBytes) | Should -BeGreaterThan $script:AggregateLogMaxBytes
+        [System.IO.File]::WriteAllText(
+            $script:AggregateLog,
+            (($seedLines -join [Environment]::NewLine) + [Environment]::NewLine),
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+        $original = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($script:AggregateLog))
+
+        Mock Move-AggregateLogFile {
+            param([string]$Source, [string]$Destination)
+            if ($Source.EndsWith('.rotation.tmp', [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw 'synthetic atomic handoff failure'
+            }
+            [System.IO.File]::Move($Source, $Destination)
+        }
+
+        { Write-Json -Level debug -Message $triggerMessage } | Should -Throw '*Aggregate launcher log write or rotation failed*'
+
+        [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($script:AggregateLog)) | Should -BeExactly $original
+        @(Get-AggregateLogArchivePaths -AggregateLogPath $script:AggregateLog) | Should -HaveCount 0
+        Should -Invoke Move-AggregateLogFile -Times 3 -Exactly -Scope It
+    }
+
+    It 'keeps oversized event details in the per-run log and bounds the aggregate summary' {
+        $largeMessage = 'synthetic oversized event ' + ('d' * 5000)
+
+        Write-Json -Level error -Message $largeMessage -Extra @{ marker = 'synthetic-only' }
+
+        (Get-Item -LiteralPath $script:AggregateLog).Length | Should -BeLessOrEqual $script:AggregateLogMaxBytes
+        $aggregateRecord = (Get-Content -LiteralPath $script:AggregateLog -Raw).Trim() | ConvertFrom-Json
+        $aggregateRecord.truncated | Should -BeTrue
+        $aggregateRecord.msg | Should -Match 'exceeded the aggregate record limit'
+        $runRecord = (Get-Content -LiteralPath $script:RunLogPath -Raw).Trim() | ConvertFrom-Json
+        $runRecord.msg | Should -BeExactly $largeMessage
+        $runRecord.marker | Should -BeExactly 'synthetic-only'
+    }
+
+    It 'compacts a legacy oversized aggregate while retaining newest records and failure context' {
+        $legacyLines = New-Object System.Collections.Generic.List[string]
+        for ($sequence = 1; $sequence -le 18; $sequence++) {
+            $legacy = [ordered]@{
+                ts = [datetime]::UtcNow.AddMinutes(-$sequence).ToString('o')
+                level = if ($sequence -eq 1) { 'error' } else { 'info' }
+                msg = "synthetic legacy record $sequence " + ('l' * 240)
+                sequence = $sequence
+            }
+            $legacyLines.Add(($legacy | ConvertTo-Json -Compress)) | Out-Null
+        }
+        [System.IO.File]::WriteAllText(
+            $script:AggregateLog,
+            (($legacyLines -join [Environment]::NewLine) + [Environment]::NewLine),
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+        (Get-Item -LiteralPath $script:AggregateLog).Length | Should -BeGreaterThan $script:AggregateLogMaxBytes
+
+        Write-Json -Level info -Message 'synthetic post-compaction event' -Extra @{ sequence = 99 }
+
+        (Get-Item -LiteralPath $script:AggregateLog).Length | Should -BeLessOrEqual $script:AggregateLogMaxBytes
+        $parsed = @(Get-Content -LiteralPath $script:AggregateLog | ForEach-Object { $_ | ConvertFrom-Json -ErrorAction Stop })
+        $parsed | Where-Object {
+            $sequenceProperty = $_.PSObject.Properties['sequence']
+            $null -ne $sequenceProperty -and $sequenceProperty.Value -eq 99
+        } | Should -Not -BeNullOrEmpty
+        $compaction = $parsed | Where-Object {
+            $rotationProperty = $_.PSObject.Properties['rotation']
+            $null -ne $rotationProperty -and $rotationProperty.Value.kind -eq 'legacy-compaction'
+        } | Select-Object -First 1
+        $compaction | Should -Not -BeNullOrEmpty
+        $compaction.rotation.latestFailure.level | Should -Be 'error'
+    }
+
+    It 'serializes concurrent writers without corrupting retained records' {
+        $script:RunLogPath = $null
+        $script:AggregateLogMaxBytes = 4096
+        $script:AggregateLogArchiveRetentionCount = 2
+        $launchScriptPath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\scripts\launch.ps1')).Path
+        $previousDotSourceOnly = [System.Environment]::GetEnvironmentVariable('AUTORESEARCH_DOT_SOURCE_ONLY', 'Process')
+        $workerScript = @'
+param(
+    [Parameter(Mandatory)][string]$LaunchScriptPath,
+    [Parameter(Mandatory)][string]$LogDirectory,
+    [Parameter(Mandatory)][string]$WriterId,
+    [Parameter(Mandatory)][int]$RecordCount
+)
+$env:AUTORESEARCH_DOT_SOURCE_ONLY = '1'
+. $LaunchScriptPath -LogDir $LogDirectory -NoGui
+function Ensure-LauncherDirectoryAcl {
+    param([string]$Path, [string]$Purpose)
+    return [pscustomobject]@{
+        Path = $Path; IsHardened = $true; Status = 'Verified'
+        FailureOperation = $null; Reason = $null
+    }
+}
+$script:RunLogPath = $null
+$script:AggregateLogMaxBytes = 4096
+$script:AggregateLogArchiveRetentionCount = 2
+$script:AggregateLogMutexWaitMilliseconds = 10000
+$script:DebugEnabled = $false
+for ($sequence = 1; $sequence -le $RecordCount; $sequence++) {
+    Write-Json -Level debug -Message "synthetic concurrent record $WriterId $sequence" -Extra @{
+        writer = $WriterId
+        sequence = $sequence
+    }
+    Start-Sleep -Milliseconds 2
+}
+'@
+        $pool = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(2, 2)
+        $jobs = New-Object System.Collections.Generic.List[object]
+        try {
+            $pool.Open()
+            foreach ($writerId in @('writer-a', 'writer-b')) {
+                $powershell = [System.Management.Automation.PowerShell]::Create()
+                $powershell.RunspacePool = $pool
+                [void]$powershell.AddScript($workerScript)
+                [void]$powershell.AddArgument($launchScriptPath)
+                [void]$powershell.AddArgument($script:LogDir)
+                [void]$powershell.AddArgument($writerId)
+                [void]$powershell.AddArgument(14)
+                $jobs.Add([pscustomobject]@{ PowerShell = $powershell; Handle = $powershell.BeginInvoke() }) | Out-Null
+            }
+            foreach ($job in $jobs) {
+                $null = $job.PowerShell.EndInvoke($job.Handle)
+                $job.PowerShell.Streams.Error.Count | Should -Be 0
+            }
+        } finally {
+            foreach ($job in $jobs) { $job.PowerShell.Dispose() }
+            $pool.Close()
+            $pool.Dispose()
+            [System.Environment]::SetEnvironmentVariable('AUTORESEARCH_DOT_SOURCE_ONLY', $previousDotSourceOnly, 'Process')
+        }
+
+        $archives = @(Get-AggregateLogArchivePaths -AggregateLogPath $script:AggregateLog | Sort-Object -Property Name)
+        $segments = @($archives) + @((Get-Item -LiteralPath $script:AggregateLog))
+        $totalBytes = [long]0
+        $parsed = @(
+            foreach ($segment in $segments) {
+                $totalBytes += [long]$segment.Length
+                foreach ($line in (Get-Content -LiteralPath $segment.FullName)) {
+                    if (-not [string]::IsNullOrWhiteSpace($line)) { $line | ConvertFrom-Json -ErrorAction Stop }
+                }
+            }
+        )
+
+        $archives.Count | Should -BeLessOrEqual $script:AggregateLogArchiveRetentionCount
+        $totalBytes | Should -BeLessOrEqual ($script:AggregateLogMaxBytes * ($script:AggregateLogArchiveRetentionCount + 1))
+        $events = @($parsed | Where-Object { $null -ne $_.PSObject.Properties['writer'] })
+        $events | Should -HaveCount 28
+        foreach ($writerId in @('writer-a', 'writer-b')) {
+            $writerEvents = @($events | Where-Object { $_.writer -eq $writerId })
+            $writerEvents | Should -HaveCount 14
+            for ($index = 0; $index -lt 14; $index++) {
+                $writerEvents[$index].sequence | Should -Be ($index + 1)
+            }
+        }
     }
 }

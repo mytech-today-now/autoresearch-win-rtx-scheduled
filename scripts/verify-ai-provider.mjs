@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 
 const root = process.cwd();
 const allowedPackage = "ai-powered";
@@ -92,6 +93,57 @@ function shouldCheckProviderCredentials(path) {
   return path !== launcherSource && !isLauncherCopy(path) && !testHarnessPattern.test(path);
 }
 
+function isEnvironmentFile(path) {
+  return basename(path).toLowerCase().startsWith(".env");
+}
+
+function isPermittedEnvironmentTemplate(path) {
+  return basename(path).toLowerCase() === ".env.example";
+}
+
+function isCiEnvironment() {
+  const value = process.env.CI?.trim();
+  return Boolean(value) && !/^(?:0|false|no)$/i.test(value);
+}
+
+function verifyTrackedEnvironmentFiles() {
+  const result = spawnSync("git", ["ls-files", "--cached", "-z"], {
+    cwd: root,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+
+  if (result.error || result.status !== 0) {
+    const stderr = result.stderr?.toString("utf8").trim() ?? "";
+    const hasNoGitMetadata =
+      result.error?.code === "ENOENT" || /not a git repository/i.test(stderr);
+    if (hasNoGitMetadata) {
+      const message =
+        "Tracked environment-file policy could not be evaluated because Git metadata is unavailable.";
+      if (isCiEnvironment()) {
+        fail(`${message} Run verification from a Git worktree in CI.`);
+      } else {
+        console.warn(`${message} Continuing outside CI.`);
+      }
+      return false;
+    }
+
+    const detail = result.error?.code
+      ? `Git could not start (${result.error.code}).`
+      : `git ls-files failed with exit code ${result.status}.`;
+    fail(`Could not inspect Git tracked paths: ${detail}`);
+    return false;
+  }
+
+  const trackedPaths = result.stdout.toString("utf8").split("\0").filter(Boolean);
+  for (const trackedPath of trackedPaths) {
+    if (!isEnvironmentFile(trackedPath) || isPermittedEnvironmentTemplate(trackedPath)) {
+      continue;
+    }
+    fail(`Tracked environment file is prohibited: ${JSON.stringify(trackedPath)}`);
+  }
+  return true;
+}
+
 function verifyManifest() {
   const manifest = readJson(join(root, "package.json"));
   const direct = [
@@ -132,7 +184,7 @@ function shouldScan(path) {
   const name = path.split(/[\\/]/).pop() ?? "";
   if (name === "verify-ai-provider.mjs") return false;
   if (name === "package-lock.json") return false;
-  if (name.startsWith(".env")) return false;
+  if (isEnvironmentFile(path)) return false;
   const dot = name.lastIndexOf(".");
   const ext = dot >= 0 ? name.slice(dot).toLowerCase() : "";
   return sourceExtensions.has(ext);
@@ -140,7 +192,13 @@ function shouldScan(path) {
 
 function walk(dir, files = []) {
   for (const entry of readdirSync(dir)) {
-    if (excludedDirs.has(entry) || entry.startsWith(".test-tmp-")) continue;
+    if (
+      excludedDirs.has(entry) ||
+      entry.startsWith(".test-tmp-") ||
+      isEnvironmentFile(entry)
+    ) {
+      continue;
+    }
     const path = join(dir, entry);
     const info = statSync(path);
     if (info.isDirectory()) {
@@ -182,6 +240,7 @@ function verifySourceAndConfig() {
   }
 }
 
+const trackedPathPolicyAvailable = verifyTrackedEnvironmentFiles();
 verifyManifest();
 verifyLockfile();
 verifySourceAndConfig();
@@ -189,4 +248,9 @@ verifySourceAndConfig();
 if (process.exitCode) {
   process.exit(process.exitCode);
 }
-console.log("Provider verification passed: ai-powered is the only direct AI interface.");
+const skippedPolicyMessage = trackedPathPolicyAvailable
+  ? ""
+  : " Tracked environment-file policy was not evaluated because Git metadata was unavailable.";
+console.log(
+  `Provider verification passed: ai-powered is the only direct AI interface.${skippedPolicyMessage}`,
+);

@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-27
+goal: Establish that idle-end cleanup is verified, bounded, and preserves
+  recovery state without changing idle settings unless the VM matrix
+  demonstrates a failure.

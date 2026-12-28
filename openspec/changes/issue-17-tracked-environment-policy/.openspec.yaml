@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-27
+goal: Enforce a Git-index-based policy for tracked .env files without reading
+  untracked local environment files.

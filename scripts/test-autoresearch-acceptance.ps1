@@ -3,7 +3,6 @@
 param()
 
 $ErrorActionPreference = "Stop"
-$script:RequiredPesterVersion = [version]'5.0.0'
 $HarnessRoot = Split-Path -Parent $PSScriptRoot
 $LaunchPath = Join-Path $PSScriptRoot "launch.ps1"
 $PreviousDotSourceOnly = $env:AUTORESEARCH_DOT_SOURCE_ONLY
@@ -36,6 +35,11 @@ function Write-ProviderVerificationFixture {
     param([Parameter(Mandatory)][string]$Root)
     New-Item -ItemType Directory -Path (Join-Path $Root 'scripts') -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $Root 'src') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $Root '.gitignore') -Value @'
+.env
+.env.*
+!.env.example
+'@ -Encoding ASCII
     Set-Content -LiteralPath (Join-Path $Root 'package.json') -Value @'
 {
   "dependencies": {
@@ -56,6 +60,9 @@ function Write-ProviderVerificationFixture {
   }
 }
 '@ -Encoding ASCII
+    $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+    & $git -C $Root init --quiet 2>&1 | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Could not initialize the disposable provider-verification repository."
 }
 
 function Invoke-LauncherForTest {
@@ -87,12 +94,21 @@ function Invoke-LauncherForTest {
 }
 
 function Invoke-ProviderVerificationForTest {
-    param([Parameter(Mandatory)][string]$Root)
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [string]$PreloadPath
+    )
     Push-Location $Root
     $previousErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        $output = & node (Join-Path $HarnessRoot 'scripts/verify-ai-provider.mjs') 2>&1
+        $nodeArguments = @()
+        if (-not [string]::IsNullOrWhiteSpace($PreloadPath)) {
+            $preloadUri = ([System.Uri]::new([System.IO.Path]::GetFullPath($PreloadPath))).AbsoluteUri
+            $nodeArguments += @('--import', $preloadUri)
+        }
+        $nodeArguments += (Join-Path $HarnessRoot 'scripts/verify-ai-provider.mjs')
+        $output = & node @nodeArguments 2>&1
         return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = @($output) }
     }
     finally {
@@ -234,6 +250,141 @@ function Test-DirtyCanonicalBootstrapRefusal {
     Assert-True ($logText -notmatch '\bclone\b') "Dirty install must not clone."
 }
 
+function Test-RevisionPinnedBootstrapRecovery {
+    Write-Host "Acceptance: revision-pinned bootstrap and rollback against local bare remote"
+    $root = New-TestRoot "revision-pinned-bootstrap"
+    $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    $fullRoot = [System.IO.Path]::GetFullPath($root)
+    $tempPrefix = $tempRoot + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $fullRoot.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to create the bootstrap acceptance fixture outside the temporary directory."
+    }
+
+    try {
+        $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+        $remote = Join-Path $root "remote.git"
+        $seed = Join-Path $root "seed"
+        $canonical = Join-Path (Join-Path $root "myTech.Today") "autoresearch-win-rtx-scheduled"
+        $childLog = Join-Path $root "fake-child.log"
+        $runnerPath = Join-Path $root "invoke-bootstrap-fixture.ps1"
+        $bootstrapSourcePath = Join-Path $root "bootstrap-source.ps1"
+
+        $bootstrapSource = [System.IO.File]::ReadAllText($LaunchPath)
+        $publicRepoUrl = "'https://github.com/mytech-today-now/autoresearch-win-rtx-scheduled.git'"
+        $bootstrapSource = $bootstrapSource.Replace($publicRepoUrl, (ConvertTo-SingleQuotedLiteral $remote))
+        [System.IO.File]::WriteAllText($bootstrapSourcePath, $bootstrapSource)
+
+        & $git init --bare $remote 2>$null | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) "Could not initialize the disposable local bare remote."
+        & $git -C $remote symbolic-ref HEAD refs/heads/main
+        Assert-True ($LASTEXITCODE -eq 0) "Could not select main on the disposable local bare remote."
+        & $git init $seed 2>$null | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) "Could not initialize the disposable seed repository."
+        & $git -C $seed branch -M main
+        Assert-True ($LASTEXITCODE -eq 0) "Could not set the disposable seed branch to main."
+        & $git -C $seed config user.name BootstrapAcceptance
+        & $git -C $seed config user.email bootstrap-acceptance@example.invalid
+        New-Item -ItemType Directory -Path (Join-Path $seed "scripts") -Force | Out-Null
+        Copy-Item -LiteralPath $bootstrapSourcePath -Destination (Join-Path $seed "scripts\launch.ps1")
+        Set-Content -LiteralPath (Join-Path $seed "tracked.txt") -Value "baseline" -Encoding ASCII
+        & $git -C $seed add -- tracked.txt scripts/launch.ps1
+        Assert-True ($LASTEXITCODE -eq 0) "Could not stage the disposable baseline commit."
+        & $git -C $seed commit --quiet -m baseline
+        Assert-True ($LASTEXITCODE -eq 0) "Could not create the disposable baseline commit."
+        & $git -C $seed remote add origin $remote
+        Assert-True ($LASTEXITCODE -eq 0) "Could not connect the seed repository to its local bare remote."
+        & $git -C $seed push --quiet --set-upstream origin main
+        Assert-True ($LASTEXITCODE -eq 0) "Could not publish the disposable baseline to the local bare remote."
+        & $git clone --quiet --branch main $remote $canonical
+        Assert-True ($LASTEXITCODE -eq 0) "Could not create the disposable canonical checkout."
+        $priorRevision = (& $git -C $canonical rev-parse --verify "HEAD^{commit}").Trim()
+        Assert-True ($LASTEXITCODE -eq 0) "Could not capture the disposable checkout's baseline revision."
+
+        Set-Content -LiteralPath (Join-Path $seed "tracked.txt") -Value "approved target" -Encoding ASCII
+        & $git -C $seed add -- tracked.txt
+        Assert-True ($LASTEXITCODE -eq 0) "Could not stage the disposable target revision."
+        & $git -C $seed commit --quiet -m moved-main
+        Assert-True ($LASTEXITCODE -eq 0) "Could not create the disposable target revision."
+        & $git -C $seed push --quiet origin main
+        Assert-True ($LASTEXITCODE -eq 0) "Could not move main on the local bare remote."
+        $targetRevision = (& $git -C $seed rev-parse --verify "HEAD^{commit}").Trim()
+        Assert-True ($LASTEXITCODE -eq 0) "Could not capture the disposable target revision."
+
+        $runner = @"
+param(
+    [Parameter(Mandatory)][string]`$BootstrapSourcePath,
+    [Parameter(Mandatory)][string]`$BootstrapRoot,
+    [Parameter(Mandatory)][string]`$ApprovedRevision,
+    [Parameter(Mandatory)][string]`$ChildLogPath,
+    [switch]`$FailAfterMerge
+)
+`$ErrorActionPreference = 'Continue'
+`$env:AUTORESEARCH_DOT_SOURCE_ONLY = '1'
+function Start-Process {
+    [CmdletBinding()]
+    param([string]`$FilePath, [object[]]`$ArgumentList, [switch]`$NoNewWindow, [switch]`$PassThru, [switch]`$Wait)
+    [System.IO.File]::AppendAllText(`$ChildLogPath, (`$FilePath + '|' + (`$ArgumentList -join '|') + [Environment]::NewLine))
+    return [pscustomobject]@{ ExitCode = 0 }
+}
+function git {
+    `$gitArguments = @(`$args)
+    & git.exe @gitArguments 2>`$null
+    `$commandExitCode = `$LASTEXITCODE
+    if (`$FailAfterMerge -and `$gitArguments.Count -ge 3 -and `$gitArguments[0] -ieq '-C' -and `$gitArguments[2] -ieq 'merge' -and `$commandExitCode -eq 0) {
+        `$commandExitCode = 86
+    }
+    `$global:LASTEXITCODE = `$commandExitCode
+}
+`$env:HOMEDRIVE = `$BootstrapRoot
+. `$BootstrapSourcePath -NoBootstrap
+Invoke-Bootstrap -ForwardArgs @('-NoGui') -BootstrapRevision `$ApprovedRevision
+"@
+        Set-Content -LiteralPath $runnerPath -Value $runner -Encoding ASCII
+
+        $childArguments = @(
+            "-BootstrapSourcePath", $bootstrapSourcePath,
+            "-BootstrapRoot", $root,
+            "-ApprovedRevision", $priorRevision,
+            "-ChildLogPath", $childLog
+        )
+        $previousErrorActionPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $unapprovedOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $runnerPath @childArguments 2>&1
+            $unapprovedExitCode = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $previousErrorActionPreference }
+        Assert-True ($unapprovedExitCode -ne 0) "A moved main was accepted with the stale revision pin."
+        Assert-True (($unapprovedOutput -join "`n") -match "does not match origin/main") "The stale pin refusal did not explain the origin/main mismatch. Output: $($unapprovedOutput -join "`n")"
+        $observedRevision = (& $git -C $canonical rev-parse --verify "HEAD^{commit}").Trim()
+        Assert-True ($observedRevision -ceq $priorRevision) "The unapproved moved main changed the canonical HEAD."
+        Assert-True (-not (Test-Path -LiteralPath $childLog)) "The unapproved moved main launched the fake child."
+
+        $targetPinIndex = [Array]::IndexOf($childArguments, $priorRevision)
+        $childArguments[$targetPinIndex] = $targetRevision
+        $childArguments += "-FailAfterMerge"
+        try {
+            $ErrorActionPreference = "Continue"
+            $failedUpdateOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $runnerPath @childArguments 2>&1
+            $failedUpdateExitCode = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $previousErrorActionPreference }
+        Assert-True ($failedUpdateExitCode -ne 0) "The injected post-merge update failure unexpectedly succeeded."
+        Assert-True (($failedUpdateOutput -join "`n") -match "Restored prior\s+commit") "The failed update did not report its verified rollback. Output: $($failedUpdateOutput -join "`n")"
+        $observedRevision = (& $git -C $canonical rev-parse --verify "HEAD^{commit}").Trim()
+        Assert-True ($observedRevision -ceq $priorRevision) "The failed approved update did not restore the prior HEAD."
+        $knownGoodRevision = (& $git -C $canonical rev-parse --verify refs/autoresearch/bootstrap/known-good).Trim()
+        Assert-True ($knownGoodRevision -ceq $priorRevision) "The known-good reference does not retain the prior revision."
+        Assert-True ((Get-Content -LiteralPath (Join-Path $canonical "tracked.txt") -Raw).Trim() -ceq "baseline") "The failed update did not restore the prior working tree."
+        Assert-True (-not (Test-Path -LiteralPath $childLog)) "The failed approved update launched the fake child."
+    }
+    finally {
+        if (Test-Path -LiteralPath $fullRoot -PathType Container) {
+            Remove-Item -LiteralPath $fullRoot -Recurse -Force -ErrorAction Stop
+        }
+    }
+}
+
 function Test-ProviderVerificationFixtures {
     Write-Host "Acceptance: provider verification fixtures"
 
@@ -293,6 +444,287 @@ AZURE_OPENAI_API_KEY=local-secret
     Assert-True (($envResult.Output -join "`n") -match 'Provider verification passed') "Local .env verification should report success."
 }
 
+function Test-ProviderTrackedEnvironmentPolicy {
+    Write-Host "Acceptance: tracked and local environment-file policy"
+    $root = New-TestRoot "provider-env-policy"
+    $fullRoot = [System.IO.Path]::GetFullPath($root)
+    $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    $tempPrefix = $tempRoot + [System.IO.Path]::DirectorySeparatorChar
+    $previousIndexPath = [Environment]::GetEnvironmentVariable('GIT_INDEX_FILE', 'Process')
+    $hadPreviousIndexPath = Test-Path Env:GIT_INDEX_FILE
+
+    if (-not $fullRoot.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to create the provider-verification fixture outside the temporary directory."
+    }
+
+    try {
+        Write-ProviderVerificationFixture -Root $root
+        $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+        $environmentPath = Join-Path $root '.env'
+        $environmentExamplePath = Join-Path $root '.env.example'
+        $readGuardPath = Join-Path $root 'scripts\issue17-env-read-guard.mjs'
+        $syntheticMarker = 'ISSUE17_SYNTHETIC_CREDENTIAL_MARKER'
+        Set-Content -LiteralPath $environmentPath -Value "OPENAI_API_KEY=$syntheticMarker" -Encoding ASCII
+        Set-Content -LiteralPath $readGuardPath -Value @'
+import fs from "node:fs";
+import path from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+
+function isEnvironmentPath(value) {
+  const filePath = typeof value === "string" ? value : Buffer.isBuffer(value) ? value.toString() : "";
+  return filePath.length > 0 && path.basename(filePath).toLowerCase().startsWith(".env");
+}
+
+for (const name of ["readFileSync", "readFile", "openSync", "open", "createReadStream"]) {
+  const original = fs[name];
+  fs[name] = function (filePath, ...args) {
+    if (isEnvironmentPath(filePath)) {
+      throw new Error("Issue 17 test guard blocked environment-file content access.");
+    }
+    return original.call(this, filePath, ...args);
+  };
+}
+
+syncBuiltinESMExports();
+'@ -Encoding ASCII
+
+        $fixtureContentsBefore = [System.IO.File]::ReadAllText($environmentPath, [System.Text.Encoding]::ASCII)
+        $localIndexPath = Join-Path $root 'issue17-local.index'
+        $env:GIT_INDEX_FILE = $localIndexPath
+        & $git -C $root read-tree --empty 2>&1 | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) "Could not create the temporary empty Git index for the local environment fixture."
+        & $git -C $root check-ignore --quiet -- .env 2>&1 | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) "The synthetic local .env fixture is not ignored."
+        $localResult = Invoke-ProviderVerificationForTest -Root $root -PreloadPath $readGuardPath
+        Assert-True ($localResult.ExitCode -eq 0) "An ignored untracked .env file should pass verification. Output: $($localResult.Output -join "`n")"
+        Assert-True (($localResult.Output -join "`n") -notmatch 'test guard blocked') "The verifier attempted to read ignored local environment contents."
+        Assert-True (-not (($localResult.Output -join "`n").Contains($syntheticMarker))) "Verifier output exposed the synthetic environment marker."
+        Assert-True ([string]::Equals([System.IO.File]::ReadAllText($environmentPath, [System.Text.Encoding]::ASCII), $fixtureContentsBefore, [System.StringComparison]::Ordinal)) "Verification changed the ignored local .env fixture."
+
+        Set-Content -LiteralPath $environmentExamplePath -Value 'OPENAI_API_KEY=replace-me' -Encoding ASCII
+        $templateIndexPath = Join-Path $root 'issue17-template.index'
+        $env:GIT_INDEX_FILE = $templateIndexPath
+        & $git -C $root read-tree --empty 2>&1 | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) "Could not create the temporary Git index for the .env.example fixture."
+        & $git -C $root add --force -- .env.example 2>&1 | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) "Could not add the placeholder template to the temporary Git index."
+        $templateResult = Invoke-ProviderVerificationForTest -Root $root -PreloadPath $readGuardPath
+        Assert-True ($templateResult.ExitCode -eq 0) "Tracked .env.example should remain permitted. Output: $($templateResult.Output -join "`n")"
+        Assert-True (($templateResult.Output -join "`n") -notmatch 'test guard blocked') "The verifier attempted to read the tracked .env.example template."
+
+        $trackedIndexPath = Join-Path $root 'issue17-tracked.index'
+        $env:GIT_INDEX_FILE = $trackedIndexPath
+        & $git -C $root read-tree --empty 2>&1 | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) "Could not create the temporary Git index for the tracked .env fixture."
+        & $git -C $root add --force -- .env 2>&1 | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) "Could not force-add the synthetic .env file to the temporary Git index."
+        $trackedResult = Invoke-ProviderVerificationForTest -Root $root -PreloadPath $readGuardPath
+        $trackedOutput = $trackedResult.Output -join "`n"
+        Assert-True ($trackedResult.ExitCode -ne 0) "A tracked synthetic .env file must fail provider verification."
+        Assert-True ($trackedOutput -match 'tracked environment file is prohibited') "The tracked .env failure did not explain the policy. Output: $trackedOutput"
+        Assert-True (-not $trackedOutput.Contains($syntheticMarker)) "Verifier output exposed the synthetic environment marker."
+        Assert-True ($trackedOutput -notmatch 'test guard blocked') "The verifier attempted to read tracked environment contents instead of rejecting the tracked path."
+
+        if ($hadPreviousIndexPath) {
+            [Environment]::SetEnvironmentVariable('GIT_INDEX_FILE', $previousIndexPath, 'Process')
+        }
+        else {
+            Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue
+        }
+        $workspaceResult = Invoke-ProviderVerificationForTest -Root $HarnessRoot -PreloadPath $readGuardPath
+        $workspaceOutput = $workspaceResult.Output -join "`n"
+        Assert-True ($workspaceResult.ExitCode -eq 0) "The active checkout should verify while a read guard rejects all environment-file content access. Output: $workspaceOutput"
+        Assert-True ($workspaceOutput -notmatch 'test guard blocked') "The verifier attempted to open a real environment-named file in the active checkout."
+    }
+    finally {
+        if ($hadPreviousIndexPath) {
+            [Environment]::SetEnvironmentVariable('GIT_INDEX_FILE', $previousIndexPath, 'Process')
+        }
+        else {
+            Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $fullRoot -PathType Container) {
+            if (-not $fullRoot.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Refusing to remove the provider-verification fixture outside the temporary directory.'
+            }
+            Remove-Item -LiteralPath $fullRoot -Recurse -Force -ErrorAction Stop
+        }
+    }
+}
+
+function Test-AiProviderPromptDisclosure {
+    Write-Host "Acceptance: synthetic AI provider prompt disclosure"
+
+    $root = New-TestRoot 'issue05-provider-disclosure'
+    $originalTemp = $env:TEMP
+    $repoRoot = Join-Path $root 'synthetic-repository'
+    $binRoot = Join-Path $root 'bin'
+    $tempRoot = Join-Path $root 'temp'
+    New-Item -ItemType Directory -Path $repoRoot,$binRoot,$tempRoot -Force | Out-Null
+
+    try {
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path $repoRoot 'program.md'), 'ISSUE05_ACCEPTANCE_PROGRAM', $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $repoRoot 'train.py'), "print('ISSUE05_ACCEPTANCE_TRAIN')", $utf8)
+        $resultsText = 'commit' + [char]9 + 'val_bpb' + [char]9 + 'status' + [char]9 + 'description' + [char]10 +
+            'ISSUE05_ACCEPTANCE_RESULT' + [char]9 + '0.123000' + [char]9 + 'keep' + [char]9 + 'synthetic acceptance run'
+        [System.IO.File]::WriteAllText((Join-Path $repoRoot 'results.tsv'), $resultsText, $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $repoRoot '.env'), 'OPENAI_API_KEY=ISSUE05_ACCEPTANCE_SECRET_FILE', $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $repoRoot 'unrelated.md'), 'ISSUE05_ACCEPTANCE_UNRELATED_FILE', $utf8)
+
+        $mockScriptPath = Join-Path $root 'fake-ai-powered.cjs'
+        $mockScript = @'
+const fs = require("fs");
+let prompt = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", chunk => { prompt += chunk; });
+process.stdin.on("end", () => {
+  const capture = {
+    prompt: prompt.trim(),
+    openaiKeyPresent: Boolean(process.env.OPENAI_API_KEY),
+    otherProviderKeysPresent: Boolean(process.env.ANTHROPIC_API_KEY || process.env.AZURE_OPENAI_API_KEY)
+  };
+  fs.writeFileSync(process.env.AUTORESEARCH_AI_EDIT_MOCK_CAPTURE, JSON.stringify(capture), "utf8");
+  const fence = String.fromCharCode(96).repeat(3);
+  process.stdout.write("DESCRIPTION: synthetic acceptance edit\n" + fence + "python\nprint('synthetic edit')\n" + fence + "\n");
+});
+'@
+        [System.IO.File]::WriteAllText($mockScriptPath, $mockScript, $utf8)
+        $shimPath = Join-Path $binRoot 'ai-powered.cmd'
+        $nodeExecutable = (Get-Command node.exe -ErrorAction Stop).Source
+        [System.IO.File]::WriteAllText(
+            $shimPath,
+            "@echo off`r`n`"$nodeExecutable`" `"%AUTORESEARCH_AI_EDIT_MOCK_SCRIPT%`" %*`r`n",
+            [System.Text.Encoding]::ASCII
+        )
+
+        $capturePath = Join-Path $root 'mock-capture.json'
+        $disclosurePath = Join-Path $root 'mock-disclosure.json'
+        $childScriptPath = Join-Path $root 'run-provider-disclosure-fixture.ps1'
+        $childScript = @'
+param(
+    [Parameter(Mandatory)][string]$RepoRoot,
+    [Parameter(Mandatory)][string]$LaunchPath,
+    [Parameter(Mandatory)][string]$DisclosurePath
+)
+$ErrorActionPreference = 'Stop'
+$env:AUTORESEARCH_DOT_SOURCE_ONLY = '1'
+$fixtureRepoRoot = $RepoRoot
+$fixtureLaunchPath = $LaunchPath
+. $fixtureLaunchPath
+$script:AggregateLog = Join-Path ([System.IO.Path]::GetTempPath()) 'issue05-acceptance-noop.jsonl'
+Set-Item Function:\Write-Json -Value { param($Level, $Message, $Extra) }
+$script:Provider = 'openai'
+$script:ProviderApiKeyForAi = 'ISSUE05_SYNTHETIC_API_KEY'
+$script:ApiKey = $null
+$cliCommand = Get-Command ai-powered -ErrorAction SilentlyContinue
+$nodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue
+if ($null -eq $cliCommand) { throw 'The local fake ai-powered command was not found in the child PATH.' }
+if ($null -eq $nodeCommand) { throw 'node.exe was not found in the child PATH.' }
+$fixtureRepoPath = [System.IO.Path]::GetFullPath($fixtureRepoRoot)
+if ([System.IO.Path]::GetFileName($fixtureRepoPath) -cne 'synthetic-repository' -or
+    [System.IO.File]::ReadAllText((Join-Path $fixtureRepoPath 'program.md')) -cne 'ISSUE05_ACCEPTANCE_PROGRAM' -or
+    [System.IO.File]::ReadAllText((Join-Path $fixtureRepoPath 'train.py')) -cne "print('ISSUE05_ACCEPTANCE_TRAIN')" -or
+    -not [System.IO.File]::ReadAllText((Join-Path $fixtureRepoPath 'results.tsv')).Contains('ISSUE05_ACCEPTANCE_RESULT')) {
+    throw 'The AI provider acceptance fixture is not the expected synthetic repository.'
+}
+Set-Item Function:\Show-AiPromptDisclosure -Value {
+    param([Parameter(Mandatory)][psobject]$Disclosure)
+    $safeDisclosure = [ordered]@{
+        ProviderName = $Disclosure.ProviderName
+        RequiresApproval = $Disclosure.RequiresApproval
+        ScopeText = $Disclosure.ScopeText
+        SourceFiles = @($Disclosure.SourceFiles)
+        ResultsFile = $Disclosure.ResultsFile
+        ResultsExcerpt = $Disclosure.ResultsExcerpt
+    }
+    [System.IO.File]::WriteAllText(
+        $env:AUTORESEARCH_AI_DISCLOSURE_CAPTURE,
+        (ConvertTo-Json -InputObject $safeDisclosure -Depth 6),
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+    return $true
+}
+$edit = Invoke-AiPoweredEdit -RepoRootPath $fixtureRepoRoot
+if (-not (Test-Path -LiteralPath $env:AUTORESEARCH_AI_EDIT_MOCK_CAPTURE -PathType Leaf)) { throw 'The fake CLI did not capture its prompt.' }
+if ($null -eq $edit -or $edit -isnot [System.Collections.IDictionary] -or
+    -not $edit.Contains('NewContent') -or $edit['NewContent'] -cne "print('synthetic edit')") {
+    throw 'The fake CLI did not return the expected synthetic edit.'
+}
+'@
+        [System.IO.File]::WriteAllText($childScriptPath, $childScript, $utf8)
+
+        $promptData = New-AiPoweredEditPromptData -RepoRootPath $repoRoot
+        $shellPath = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            Join-Path $PSHOME 'powershell.exe'
+        } else {
+            Join-Path $PSHOME 'pwsh.exe'
+        }
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $shellPath
+        $startInfo.Arguments = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + $childScriptPath + '"' +
+            ' -RepoRoot "' + $repoRoot + '" -LaunchPath "' + $LaunchPath + '" -DisclosurePath "' + $disclosurePath + '"'
+        $startInfo.WorkingDirectory = $root
+        $startInfo.UseShellExecute = $false
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        foreach ($name in @(
+            'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'AZURE_OPENAI_API_KEY', 'AUTORESEARCH_API_KEY_PIPE',
+            'AZURE_OPENAI_ENDPOINT', 'AZURE_OPENAI_DEPLOYMENT', 'OLLAMA_HOST'
+        )) {
+            [void]$startInfo.EnvironmentVariables.Remove($name)
+        }
+        $startInfo.EnvironmentVariables['PATH'] = $binRoot + ';' + [Environment]::GetEnvironmentVariable('PATH', 'Process')
+        $startInfo.EnvironmentVariables['TEMP'] = $tempRoot
+        $startInfo.EnvironmentVariables['TMP'] = $tempRoot
+        $startInfo.EnvironmentVariables['AI_PROVIDER'] = 'openai'
+        $startInfo.EnvironmentVariables['AI_MODEL'] = 'issue05-synthetic-model'
+        $startInfo.EnvironmentVariables['AI_POWERED_MODEL'] = 'issue05-synthetic-model'
+        $startInfo.EnvironmentVariables['AUTORESEARCH_DOT_SOURCE_ONLY'] = '1'
+        $startInfo.EnvironmentVariables['AUTORESEARCH_AI_EDIT_MOCK_SCRIPT'] = $mockScriptPath
+        $startInfo.EnvironmentVariables['AUTORESEARCH_AI_EDIT_MOCK_CAPTURE'] = $capturePath
+        $startInfo.EnvironmentVariables['AUTORESEARCH_AI_DISCLOSURE_CAPTURE'] = $disclosurePath
+
+        $child = New-Object System.Diagnostics.Process
+        $child.StartInfo = $startInfo
+        [void]$child.Start()
+        $childOutput = $child.StandardOutput.ReadToEnd()
+        $childError = $child.StandardError.ReadToEnd()
+        $child.WaitForExit()
+        Assert-True ($child.ExitCode -eq 0) "The synthetic disclosure child failed with exit code $($child.ExitCode): $childOutput $childError"
+        Assert-True (Test-Path -LiteralPath $capturePath -PathType Leaf) "The fake AI CLI did not capture a prompt."
+        Assert-True (Test-Path -LiteralPath $disclosurePath -PathType Leaf) "The provider preview was not captured."
+        $capture = [System.IO.File]::ReadAllText($capturePath, $utf8) | ConvertFrom-Json
+        $disclosure = [System.IO.File]::ReadAllText($disclosurePath, $utf8) | ConvertFrom-Json
+        Assert-True ($disclosure.ProviderName -eq 'OpenAI' -and $disclosure.RequiresApproval) "The cloud provider scope was not disclosed."
+        Assert-True (($disclosure.SourceFiles -join ',') -eq 'program.md,train.py') "The preview listed unexpected source files."
+        Assert-True ($disclosure.ResultsFile -eq 'results.tsv') "The preview omitted the results file name."
+        Assert-True ([string]::Equals([string]$disclosure.ResultsExcerpt, [string]$promptData.ResultsExcerpt, [System.StringComparison]::Ordinal)) "The displayed results excerpt differs from the prompt builder output."
+        Assert-True ($capture.prompt -eq $promptData.PromptText.Trim()) "The captured mock prompt differs from the exact prompt builder output."
+        Assert-True ($capture.prompt.Contains($disclosure.ResultsExcerpt)) "The captured prompt does not contain the disclosed results excerpt."
+        Assert-True ($capture.prompt.Contains('ISSUE05_ACCEPTANCE_PROGRAM')) "The prompt omitted the synthetic program marker."
+        Assert-True ($capture.prompt.Contains('ISSUE05_ACCEPTANCE_TRAIN')) "The prompt omitted the synthetic train marker."
+        Assert-True (-not $capture.prompt.Contains('ISSUE05_ACCEPTANCE_SECRET_FILE')) "The prompt included a synthetic .env secret."
+        Assert-True (-not $capture.prompt.Contains('ISSUE05_ACCEPTANCE_UNRELATED_FILE')) "The prompt included an unrelated synthetic file."
+        Assert-True ($capture.openaiKeyPresent -and -not $capture.otherProviderKeysPresent) "The fake CLI did not receive only the selected provider key."
+        $displayed = @($disclosure.ScopeText,$disclosure.SourceFiles,$disclosure.ResultsFile,$disclosure.ResultsExcerpt) -join "`n"
+        Assert-True (-not $displayed.Contains('ISSUE05_SYNTHETIC_API_KEY')) "The disclosure exposed the synthetic provider key."
+        Assert-True (-not $displayed.Contains('ISSUE05_ACCEPTANCE_TRAIN')) "The disclosure displayed full source contents."
+    }
+    finally {
+        if (Test-Path -LiteralPath $root -PathType Container) {
+            $tempBase = [System.IO.Path]::GetFullPath([string]$originalTemp)
+            $fullRoot = [System.IO.Path]::GetFullPath($root)
+            $tempPrefix = $tempBase.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) +
+                [System.IO.Path]::DirectorySeparatorChar
+            if (-not $fullRoot.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Refusing to remove the synthetic acceptance fixture outside the original temporary directory.'
+            }
+            Remove-Item -LiteralPath $fullRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Test-LaunchGuiPolicyLayout {
     Write-Host "Acceptance: launcher GUI policy layout"
     $guiTestPath = Join-Path $PSScriptRoot "test-launch-gui-layout.ps1"
@@ -302,19 +734,25 @@ function Test-LaunchGuiPolicyLayout {
 
 function Test-LaunchPesterSuite {
     Write-Host "Acceptance: launch.ps1 Pester suite"
-    $pesterPath = Join-Path $HarnessRoot "tests\launch.Tests.ps1"
-    Assert-True (Test-Path -LiteralPath $pesterPath) "launch.Tests.ps1 is missing."
-    Import-Module Pester -RequiredVersion $script:RequiredPesterVersion -ErrorAction Stop
-    $result = Invoke-Pester -Path $pesterPath -PassThru
-    Assert-True ($result.FailedCount -eq 0) "launch.Tests.ps1 reported failing tests."
+    $pesterRunnerPath = Join-Path $HarnessRoot "scripts\test-autoresearch-powershell.ps1"
+    Assert-True (Test-Path -LiteralPath $pesterRunnerPath) "The PowerShell Pester runner is missing."
+
+    $shell = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
+    Write-Host ('Acceptance Pester parent: {0} {1}; PID={2}; launching {3}' -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, $PID, $shell)
+    & $shell -NoProfile -ExecutionPolicy Bypass -File $pesterRunnerPath
+    $pesterExitCode = $LASTEXITCODE
+    Assert-True ($pesterExitCode -eq 0) "The Pester suite failed in isolated $shell session with exit code $pesterExitCode."
 }
 
 function Get-AcceptanceScenarioNames {
     return @(
         'Test-ProviderAndManifests'
         'Test-ProviderVerificationFixtures'
+        'Test-ProviderTrackedEnvironmentPolicy'
+        'Test-AiProviderPromptDisclosure'
         'Test-ImportOnlyBootstrapBoundary'
         'Test-DirtyCanonicalBootstrapRefusal'
+        'Test-RevisionPinnedBootstrapRecovery'
         'Test-LaunchPesterSuite'
         'Test-LaunchGuiPolicyLayout'
     )

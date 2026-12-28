@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-27
+goal: Bound aggregate launcher log storage with atomic rotation while preserving
+  recent diagnostics and per-run retention.

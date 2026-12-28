@@ -218,18 +218,31 @@ def _token_bytes_cache_path(dataset_name=None):
 
 
 def _write_json_cache(path, payload):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    temp_path = path + ".tmp"
+    temp_dir = os.path.dirname(path)
+    os.makedirs(temp_dir, exist_ok=True)
+    temp_path = None
     try:
-        with open(temp_path, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=temp_dir,
+            prefix=f"{os.path.basename(path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temp_path = f.name
             json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
             f.write("\n")
+            f.flush()
         os.replace(temp_path, path)
+        temp_path = None
     except (OSError, TypeError) as exc:
-        _remove_path(temp_path)
         raise TokenizerCacheError(
             f"Tokenizer cache write error at {path}: {exc}"
         ) from exc
+    finally:
+        if temp_path is not None:
+            _remove_path(temp_path)
 
 
 def _load_json_cache(path, cache_kind, dataset_name, expected_version):

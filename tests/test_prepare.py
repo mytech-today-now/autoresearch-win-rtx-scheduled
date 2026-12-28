@@ -3,6 +3,9 @@ import hashlib
 import io
 import json
 import os
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import types
@@ -114,6 +117,297 @@ class PrepareTestCase(unittest.TestCase):
         )
         prepare._write_json_cache(path, payload)
         return path
+
+
+class PrepareJsonCacheWriterTests(PrepareTestCase):
+    @contextlib.contextmanager
+    def _paused_writers(self, cache_path, worker_ids):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(len(worker_ids))
+        listener.settimeout(60)
+        host, port = listener.getsockname()
+        processes = {}
+        connections = {}
+        temporary_paths = {}
+        script = r"""
+import socket
+import sys
+import prepare
+
+cache_path, worker_id, host, port = sys.argv[1:5]
+original_dump = prepare.json.dump
+
+def barrier_dump(payload, stream, **kwargs):
+    with socket.create_connection((host, int(port)), timeout=60) as connection:
+        message = f"{worker_id}\t{stream.name}\n".encode("utf-8")
+        connection.sendall(message)
+        decision = connection.recv(16)
+    if worker_id == "fail":
+        if decision != b"fail":
+            raise RuntimeError("unexpected barrier signal for failing writer")
+        raise TypeError("injected cache serialization failure")
+    if decision not in (b"go", b"write"):
+        raise RuntimeError("unexpected barrier signal for cache writer")
+    return original_dump(payload, stream, **kwargs)
+
+prepare.json.dump = barrier_dump
+try:
+    prepare._write_json_cache(
+        cache_path,
+        {"writer": worker_id, "payload": [worker_id, "complete"]},
+    )
+except prepare.TokenizerCacheError as exc:
+    if worker_id == "fail":
+        print(str(exc), file=sys.stderr)
+        sys.exit(17)
+    print(str(exc), file=sys.stderr)
+    sys.exit(23)
+"""
+        repository_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        try:
+            for worker_id in worker_ids:
+                processes[worker_id] = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        script,
+                        cache_path,
+                        worker_id,
+                        host,
+                        str(port),
+                    ],
+                    cwd=repository_root,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+
+            for _ in worker_ids:
+                connection, _ = listener.accept()
+                connection.settimeout(60)
+                message = bytearray()
+                while not message.endswith(b"\n"):
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        raise AssertionError("cache writer exited before reaching the barrier")
+                    message.extend(chunk)
+                worker_id, temporary_path = (
+                    message.decode("utf-8").rstrip("\n").split("\t", 1)
+                )
+                connections[worker_id] = connection
+                temporary_paths[worker_id] = temporary_path
+
+            yield processes, connections, temporary_paths
+        finally:
+            for worker_id, connection in connections.items():
+                try:
+                    connection.sendall(b"fail" if worker_id == "fail" else b"go")
+                except OSError:
+                    pass
+            for process in processes.values():
+                try:
+                    process.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+            for connection in connections.values():
+                connection.close()
+            listener.close()
+
+    def _temporary_cache_files(self, cache_path):
+        cache_directory = os.path.dirname(cache_path)
+        return [
+            os.path.join(cache_directory, name)
+            for name in os.listdir(cache_directory)
+            if name.endswith(".tmp")
+        ]
+
+    def test_cache_writer_subprocesses_use_unique_temps_and_publish_valid_json(self):
+        cache_path = os.path.join(self.cache_dir, "shared-cache.json")
+        worker_ids = ("writer-a", "writer-b")
+
+        with self._paused_writers(
+            cache_path,
+            worker_ids,
+        ) as (processes, connections, temporary_paths):
+            self.assertEqual(set(temporary_paths), set(worker_ids))
+            self.assertEqual(len(set(temporary_paths.values())), 2)
+            self.assertTrue(all(os.path.exists(path) for path in temporary_paths.values()))
+            self.assertTrue(
+                all(
+                    os.path.dirname(os.path.abspath(path))
+                    == os.path.dirname(os.path.abspath(cache_path))
+                    for path in temporary_paths.values()
+                )
+            )
+
+            for connection in connections.values():
+                connection.sendall(b"go")
+            return_codes = []
+            for worker_id, process in processes.items():
+                stdout, stderr = process.communicate(timeout=60)
+                self.assertIn(
+                    process.returncode,
+                    (0, 23),
+                    f"{worker_id}: {stdout}\n{stderr}",
+                )
+                if process.returncode == 23:
+                    self.assertIn("Tokenizer cache write error at", stderr)
+                return_codes.append(process.returncode)
+            self.assertIn(0, return_codes)
+
+        with open(cache_path, "r", encoding="utf-8") as cache_file:
+            final_payload = json.load(cache_file)
+        self.assertIn(final_payload["writer"], worker_ids)
+        self.assertEqual(final_payload["payload"], [final_payload["writer"], "complete"])
+        self.assertEqual(self._temporary_cache_files(cache_path), [])
+
+    def test_failed_cache_writer_does_not_remove_other_writers_temp(self):
+        cache_path = os.path.join(self.cache_dir, "shared-cache.json")
+        previous_bytes = b'{"writer":"previous"}\n'
+        with open(cache_path, "wb") as cache_file:
+            cache_file.write(previous_bytes)
+
+        with self._paused_writers(
+            cache_path,
+            ("fail", "success"),
+        ) as (processes, connections, temporary_paths):
+            self.assertEqual(len(set(temporary_paths.values())), 2)
+            failing_path = temporary_paths["fail"]
+            successful_path = temporary_paths["success"]
+            self.assertNotEqual(failing_path, successful_path)
+            self.assertTrue(os.path.exists(failing_path))
+            self.assertTrue(os.path.exists(successful_path))
+
+            connections["fail"].sendall(b"fail")
+            failed_stdout, failed_stderr = processes["fail"].communicate(timeout=60)
+            self.assertEqual(
+                processes["fail"].returncode,
+                17,
+                f"{failed_stdout}\n{failed_stderr}",
+            )
+            self.assertIn("Tokenizer cache write error at", failed_stderr)
+            self.assertFalse(os.path.exists(failing_path))
+            self.assertTrue(os.path.exists(successful_path))
+            with open(cache_path, "rb") as cache_file:
+                self.assertEqual(cache_file.read(), previous_bytes)
+
+            connections["success"].sendall(b"write")
+            success_stdout, success_stderr = processes["success"].communicate(timeout=60)
+            self.assertEqual(
+                processes["success"].returncode,
+                0,
+                f"{success_stdout}\n{success_stderr}",
+            )
+
+        with open(cache_path, "r", encoding="utf-8") as cache_file:
+            self.assertEqual(
+                json.load(cache_file),
+                {"writer": "success", "payload": ["success", "complete"]},
+            )
+        self.assertEqual(self._temporary_cache_files(cache_path), [])
+
+    def test_cache_write_serialization_failure_preserves_previous_file_and_cleans_temp(self):
+        cache_path = os.path.join(self.cache_dir, "cache.json")
+        previous_bytes = b'{"writer":"previous"}\n'
+        with open(cache_path, "wb") as cache_file:
+            cache_file.write(previous_bytes)
+
+        with mock.patch.object(prepare.json, "dump", side_effect=TypeError("invalid payload")):
+            with self.assertRaises(prepare.TokenizerCacheError):
+                prepare._write_json_cache(cache_path, {"writer": "new"})
+
+        with open(cache_path, "rb") as cache_file:
+            self.assertEqual(cache_file.read(), previous_bytes)
+        self.assertEqual(self._temporary_cache_files(cache_path), [])
+
+    def test_cache_write_flush_failure_preserves_previous_file_and_cleans_temp(self):
+        cache_path = os.path.join(self.cache_dir, "cache.json")
+        previous_bytes = b'{"writer":"previous"}\n'
+        with open(cache_path, "wb") as cache_file:
+            cache_file.write(previous_bytes)
+
+        original_named_temporary_file = prepare.tempfile.NamedTemporaryFile
+
+        class FlushFailingTempFile:
+            def __init__(self, **kwargs):
+                self._file = original_named_temporary_file(**kwargs)
+                self.name = self._file.name
+
+            def __enter__(self):
+                self._file.__enter__()
+                return self
+
+            def __exit__(self, *exc_info):
+                return self._file.__exit__(*exc_info)
+
+            def write(self, value):
+                return self._file.write(value)
+
+            def flush(self):
+                raise OSError("synthetic flush failure")
+
+        with mock.patch.object(
+            prepare.tempfile,
+            "NamedTemporaryFile",
+            side_effect=FlushFailingTempFile,
+        ):
+            with self.assertRaises(prepare.TokenizerCacheError):
+                prepare._write_json_cache(cache_path, {"writer": "new"})
+
+        with open(cache_path, "rb") as cache_file:
+            self.assertEqual(cache_file.read(), previous_bytes)
+        self.assertEqual(self._temporary_cache_files(cache_path), [])
+
+    def test_cache_write_unexpected_failure_cleans_owned_temp(self):
+        cache_path = os.path.join(self.cache_dir, "cache.json")
+
+        with mock.patch.object(
+            prepare.json,
+            "dump",
+            side_effect=RuntimeError("unexpected failure"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "unexpected failure"):
+                prepare._write_json_cache(cache_path, {"writer": "new"})
+
+        self.assertFalse(os.path.exists(cache_path))
+        self.assertEqual(self._temporary_cache_files(cache_path), [])
+
+    def test_cache_replacement_uses_same_directory_and_cleans_failed_temp(self):
+        cache_path = os.path.join(self.cache_dir, "cache.json")
+        payload = {"writer": "new", "payload": ["complete"]}
+        replacement_calls = []
+        original_replace = prepare.os.replace
+
+        def record_replace(source, destination):
+            replacement_calls.append((source, destination))
+            return original_replace(source, destination)
+
+        with mock.patch.object(prepare.os, "replace", side_effect=record_replace):
+            prepare._write_json_cache(cache_path, payload)
+
+        self.assertEqual(len(replacement_calls), 1)
+        source, destination = replacement_calls[0]
+        self.assertEqual(destination, cache_path)
+        self.assertEqual(
+            os.path.dirname(os.path.abspath(source)),
+            os.path.dirname(os.path.abspath(destination)),
+        )
+        self.assertFalse(os.path.exists(source))
+        with open(cache_path, "r", encoding="utf-8") as cache_file:
+            self.assertEqual(json.load(cache_file), payload)
+
+        previous_bytes = b'{"writer":"previous"}\n'
+        with open(cache_path, "wb") as cache_file:
+            cache_file.write(previous_bytes)
+        with mock.patch.object(prepare.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(prepare.TokenizerCacheError):
+                prepare._write_json_cache(cache_path, {"writer": "failed"})
+        with open(cache_path, "rb") as cache_file:
+            self.assertEqual(cache_file.read(), previous_bytes)
+        self.assertEqual(self._temporary_cache_files(cache_path), [])
 
 
 class PrepareMainTests(PrepareTestCase):

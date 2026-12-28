@@ -93,14 +93,16 @@
 .PARAMETER LogDir
     Directory where logs are written. Created if missing. Two log surfaces
     are produced:
-      * <LogDir>\autoresearch.jsonl                  (append-only aggregate)
+      * <LogDir>\autoresearch.jsonl                  (10 MiB active aggregate segment)
+      * <LogDir>\autoresearch-archive-*.jsonl       (up to three rotated segments)
       * <LogDir>\autoresearch-run-<UTC-stamp>.jsonl  (one per invocation)
     Per-run files are retained with a hybrid policy: keep anything newer
     than `-LogRetentionDays`, keep up to `-LogRetentionCount` older files,
     and always preserve the most recent success and most recent failure when
     they exist. Before deleting any eligible files, the aggregate log receives
     a pruning plan; a completion summary is appended after the delete
-    attempts. The aggregate log is never rotated.
+    attempts. Aggregate rotation adds a continuation marker and a retention
+    outcome record while keeping the active segment and newest archives.
     Default: "$env:HOMEDRIVE\myTech.Today\logs" (typically C:\myTech.Today\logs).
 
     Example:
@@ -170,8 +172,9 @@
     invocation on the configured trigger. The selected scheduler policy
     controls whether the task is interactive, idle-only, or unattended. The
     registered task action launches the hidden `-RunLoop` child, records its
-    PID/command/exit code, and mirrors the child exit status back to Task
-    Scheduler. An existing task with the same name is unregistered first.
+    PID, redacted command line, attempt count, terminal reason, and exit code,
+    then mirrors the child exit status back to Task Scheduler. An existing
+    task with the same name is unregistered first.
 
     Example (schedule daily at 03:00 - the defaults):
         pwsh -File .\scripts\launch.ps1 -RegisterTask
@@ -228,11 +231,18 @@
     import-only mode for test harnesses and returns immediately after loading
     helper functions.
 
+.PARAMETER BootstrapRevision
+    Full commit SHA expected from origin/main when the launcher bootstraps its
+    canonical checkout. The exact target must match before checkout, update,
+    or relaunch. Set AUTORESEARCH_BOOTSTRAP_REVISION as a policy default.
+    Review the target commit before supplying its 40- or 64-character SHA.
+
 .PARAMETER TaskSupervisor
     Internal switch used by the scheduled task action. Launches the hidden
     `-RunLoop` child process, records the child PID, a redacted command line,
-    and exit code in the task launch state file, and exits with the child's
-    status so Task Scheduler can see the real result.
+    attempt count, terminal class/reason, and exit code in the task launch
+    state file, then exits with the child's status so Task Scheduler sees the
+    real result.
 
 .PARAMETER MaxConsecutiveIterationFailures
     Maximum number of consecutive failed loop iterations before the loop
@@ -306,6 +316,8 @@
 
     Logs:
       Aggregate JSONL: <LogDir>\autoresearch.jsonl
+      Aggregate rotation: 10 MiB active segment, three rotated segments,
+                          same-directory atomic moves and retention summaries
       Per-run JSONL:   <LogDir>\autoresearch-run-<UTC-stamp>.jsonl
       Per-run files are pruned with a hybrid age/count policy that always
       keeps the newest success and newest failure when present.
@@ -318,7 +330,8 @@
                    The supervisor launches the hidden `-RunLoop` child and
                    writes `%HOMEDRIVE%\myTech.Today\logs\autoresearch-task-launch.json`
                    using the same selected PowerShell executable.
-                   with the child PID, redacted command line, and exit code
+                   with the child PID, redacted command line, attempt count,
+                   terminal class/reason, and exit code
                    before exiting with the child's status so Task Scheduler
                    sees the real result.
       Workload:    The hidden child drives the autoresearch loop from
@@ -344,8 +357,9 @@
       Principal:   current user, highest run level, with the selected
                    logon mode reflected in the task XML.
       Settings:    StartWhenAvailable, AllowStartIfOnBatteries,
-                   DontStopIfGoingOnBatteries, RestartCount=3,
-                   RestartInterval=5m, MultipleInstances=IgnoreNew
+                   DontStopIfGoingOnBatteries, MultipleInstances=IgnoreNew.
+                   RestartOnFailure is omitted; transient iteration failures
+                   retry only inside the bounded RunLoop policy.
       Idle policy: IdleOnly logs why the initial wait window expires. If
                    activity resumes or idle detection becomes unavailable
                    during a run, the launcher stops that iteration and starts
@@ -387,6 +401,7 @@ param(
     [switch]$Unregister,
     [switch]$Update,
     [switch]$NoBootstrap,
+    [string]$BootstrapRevision = $env:AUTORESEARCH_BOOTSTRAP_REVISION,
     [switch]$TaskSupervisor,
     [switch]$NoGui,
     [switch]$Debug
@@ -403,6 +418,8 @@ $Script:ScheduledTaskAuthor = 'myTech.Today (sales@mytech.today)'
 $Script:InstallRoot = Join-Path $env:HOMEDRIVE 'myTech.Today'
 $Script:CanonicalRepo = Join-Path $Script:InstallRoot 'autoresearch-win-rtx-scheduled'
 $Script:CanonicalScript = Join-Path $Script:CanonicalRepo 'scripts\launch.ps1'
+$Script:ApiKeyPipeEnvironmentVariable = 'AUTORESEARCH_API_KEY_PIPE'
+$Script:ScheduledCredentialTargetPrefix = 'myTech.Today/autoresearch-win-rtx-scheduled'
 $Script:LegacyDefaultsPath = Join-Path (Split-Path -Parent $Script:CanonicalScript) 'launch.json'
 $Script:DefaultsPath = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
     Join-Path $env:LOCALAPPDATA 'myTech.Today\autoresearch-win-rtx-scheduled\launch.json'
@@ -413,8 +430,13 @@ $Script:RepoUrl = 'https://github.com/mytech-today-now/autoresearch-win-rtx-sche
 # scripts/bump-and-push.ps1 defines main as the release branch and pushes to origin/main.
 $Script:BootstrapBranch = 'main'
 $Script:AggregateLog = Join-Path $LogDir 'autoresearch.jsonl'
+$Script:AggregateLogMaxBytes = 10MB
+$Script:AggregateLogArchiveRetentionCount = 3
+$Script:AggregateLogMutexWaitMilliseconds = 30000
 $Script:RunLogPath = $null
 $Script:AutoresearchLoopLock = $null
+$Script:AutoresearchIsolationSession = $null
+$Script:AutoresearchIsolationPoisoned = $false
 $Script:TaskLaunchStatePath = Join-Path $LogDir 'autoresearch-task-launch.json'
 $Script:LauncherAclStatus = @{}
 $Script:LauncherAclFailure = $null
@@ -426,6 +448,7 @@ function ConvertTo-ForwardArgs {
     param([System.Collections.IDictionary]$Bound)
     $out = @()
     foreach ($k in $Bound.Keys) {
+        if ([string]$k -ieq 'ApiKey') { continue }
         $v = $Bound[$k]
         if ($v -is [System.Management.Automation.SwitchParameter]) {
             if ($v.IsPresent) { $out += "-$k" }
@@ -434,6 +457,299 @@ function ConvertTo-ForwardArgs {
         }
     }
     return ,$out
+}
+
+function New-ProtectedApiKeyPipe {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($null -eq $identity.User) {
+        throw 'The current Windows user could not be identified.'
+    }
+
+    $pipeSecurity = [System.IO.Pipes.PipeSecurity]::new()
+    $pipeSecurity.SetAccessRuleProtection($true, $false)
+    $pipeRule = [System.IO.Pipes.PipeAccessRule]::new(
+        $identity.User,
+        [System.IO.Pipes.PipeAccessRights]::ReadWrite,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    [void]$pipeSecurity.AddAccessRule($pipeRule)
+
+    $pipeName = 'autoresearch-api-' + [guid]::NewGuid().ToString('N')
+    $pipeOptions = [System.IO.Pipes.PipeOptions]::Asynchronous
+    $pipeRights = [System.IO.Pipes.PipeAccessRights]0
+    $pipeAclType = 'System.IO.Pipes.NamedPipeServerStreamAcl' -as [type]
+    if ($null -ne $pipeAclType) {
+        $pipeFactory = $pipeAclType.GetMethods() | Where-Object {
+            $_.Name -eq 'Create' -and $_.GetParameters().Count -eq 10
+        } | Select-Object -First 1
+        if ($null -eq $pipeFactory) {
+            throw 'The protected named-pipe factory is unavailable.'
+        }
+        $pipeStream = $pipeFactory.Invoke($null, [object[]]@(
+            $pipeName,
+            [System.IO.Pipes.PipeDirection]::InOut,
+            1,
+            [System.IO.Pipes.PipeTransmissionMode]::Byte,
+            $pipeOptions,
+            0,
+            0,
+            $pipeSecurity,
+            [System.IO.HandleInheritability]::None,
+            $pipeRights
+        ))
+    } else {
+        $pipeConstructor = [System.IO.Pipes.NamedPipeServerStream].GetConstructors() | Where-Object {
+            $_.GetParameters().Count -eq 8 -and $_.GetParameters()[7].ParameterType -eq [System.IO.Pipes.PipeSecurity]
+        } | Select-Object -First 1
+        if ($null -eq $pipeConstructor) {
+            throw 'The protected named-pipe constructor is unavailable.'
+        }
+        $pipeStream = $pipeConstructor.Invoke([object[]]@(
+            $pipeName,
+            [System.IO.Pipes.PipeDirection]::InOut,
+            1,
+            [System.IO.Pipes.PipeTransmissionMode]::Byte,
+            $pipeOptions,
+            0,
+            0,
+            $pipeSecurity
+        ))
+    }
+
+    return [pscustomobject]@{
+        Name = $pipeName
+        Stream = $pipeStream
+        Security = $pipeSecurity
+    }
+}
+
+function Receive-ProtectedApiKey {
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('^autoresearch-api-[0-9a-f]{32}$')]
+        [string]$PipeName,
+        [ValidateRange(1, 300000)]
+        [int]$ConnectTimeoutMilliseconds = 30000
+    )
+
+    $client = $null
+    $reader = $null
+    $writer = $null
+    $credentialBytes = $null
+    $credential = $null
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    try {
+        $client = New-Object System.IO.Pipes.NamedPipeClientStream(
+            '.',
+            $PipeName,
+            [System.IO.Pipes.PipeDirection]::InOut,
+            [System.IO.Pipes.PipeOptions]::None
+        )
+        $client.Connect($ConnectTimeoutMilliseconds)
+        $reader = New-Object System.IO.BinaryReader($client, $utf8, $true)
+        $credentialLength = $reader.ReadInt32()
+        if ($credentialLength -lt 1 -or $credentialLength -gt 65536) {
+            throw 'The protected credential payload length is invalid.'
+        }
+
+        $credentialBytes = $reader.ReadBytes($credentialLength)
+        if ($credentialBytes.Length -ne $credentialLength) {
+            throw 'The protected credential payload was incomplete.'
+        }
+        $credential = $utf8.GetString($credentialBytes)
+
+        $writer = New-Object System.IO.BinaryWriter($client, $utf8, $true)
+        $writer.Write([byte]0xA1)
+        $writer.Flush()
+        if ($client.ReadByte() -ne 0xA2) {
+            throw 'The protected credential handoff was not approved by the launcher.'
+        }
+
+        return $credential
+    } catch {
+        throw [System.InvalidOperationException]::new('The protected API-key handoff could not be read or approved.')
+    } finally {
+        $credential = $null
+        if ($null -ne $credentialBytes) {
+            [Array]::Clear($credentialBytes, 0, $credentialBytes.Length)
+        }
+        if ($null -ne $writer) { $writer.Dispose() }
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $client) { $client.Dispose() }
+    }
+}
+
+function Format-WindowsProcessArguments {
+    param([Parameter(Mandatory)][string[]]$Arguments)
+
+    $formattedArguments = foreach ($argument in $Arguments) {
+        if ($null -eq $argument) { $argument = '' }
+        $builder = New-Object System.Text.StringBuilder
+        [void]$builder.Append([char]34)
+        $backslashCount = 0
+        foreach ($character in $argument.ToCharArray()) {
+            if ($character -eq [char]92) {
+                $backslashCount++
+                continue
+            }
+            if ($character -eq [char]34) {
+                if ($backslashCount -gt 0) {
+                    [void]$builder.Append([char]92, ($backslashCount * 2) + 1)
+                } else {
+                    [void]$builder.Append([char]92)
+                }
+                [void]$builder.Append([char]34)
+                $backslashCount = 0
+                continue
+            }
+            if ($backslashCount -gt 0) {
+                [void]$builder.Append([char]92, $backslashCount)
+                $backslashCount = 0
+            }
+            [void]$builder.Append($character)
+        }
+        if ($backslashCount -gt 0) {
+            [void]$builder.Append([char]92, $backslashCount * 2)
+        }
+        [void]$builder.Append([char]34)
+        $builder.ToString()
+    }
+    return ($formattedArguments -join ' ')
+}
+
+function Start-ProtectedApiKeyProcess {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [Parameter(Mandatory)][string[]]$ArgumentList,
+        [Parameter(Mandatory)][string]$PipeName,
+        [Parameter(Mandatory)][string]$PipeEnvironmentVariable,
+        [string]$WorkingDirectory,
+        [switch]$Hidden
+    )
+
+    $processStartInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $processStartInfo.FileName = $FilePath
+    $processStartInfo.Arguments = Format-WindowsProcessArguments -Arguments $ArgumentList
+    $processStartInfo.UseShellExecute = $false
+    $processStartInfo.EnvironmentVariables[$PipeEnvironmentVariable] = $PipeName
+    if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+        $processStartInfo.WorkingDirectory = $WorkingDirectory
+    }
+    if ($Hidden) {
+        $processStartInfo.CreateNoWindow = $true
+        $processStartInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    }
+    return [System.Diagnostics.Process]::Start($processStartInfo)
+}
+
+function Start-ProtectedApiKeyChild {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [Parameter(Mandatory)][string[]]$ArgumentList,
+        [Parameter(Mandatory)][ref]$ApiKeyReference,
+        [Parameter(Mandatory)][string]$PipeEnvironmentVariable,
+        [string]$WorkingDirectory,
+        [switch]$Hidden,
+        [scriptblock]$OnProcessStarted
+    )
+
+    if ([string]::IsNullOrWhiteSpace([string]$ApiKeyReference.Value)) {
+        throw [System.InvalidOperationException]::new('A non-empty API key is required for the protected handoff.')
+    }
+
+    $handoff = $null
+    $process = $null
+    $writer = $null
+    $credentialBytes = $null
+    $credential = [string]$ApiKeyReference.Value
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    try {
+        $handoff = New-ProtectedApiKeyPipe
+        if ($null -eq $handoff -or [string]::IsNullOrWhiteSpace($handoff.Name) -or $null -eq $handoff.Stream) {
+            throw 'The protected named-pipe server was not created.'
+        }
+
+        $startParameters = @{
+            FilePath = $FilePath
+            ArgumentList = $ArgumentList
+            PipeName = $handoff.Name
+            PipeEnvironmentVariable = $PipeEnvironmentVariable
+        }
+        if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+            $startParameters.WorkingDirectory = $WorkingDirectory
+        }
+        if ($Hidden) {
+            $startParameters.Hidden = $true
+        }
+        $process = Start-ProtectedApiKeyProcess @startParameters
+        if ($null -eq $process) {
+            throw 'The canonical child process was not created.'
+        }
+        if ($null -ne $OnProcessStarted) {
+            & $OnProcessStarted ([int]$process.Id)
+        }
+
+        $connectionTask = $handoff.Stream.WaitForConnectionAsync()
+        if (-not $connectionTask.Wait(30000)) {
+            throw 'The canonical child did not connect to the protected handoff in time.'
+        }
+
+        $credentialBytes = $utf8.GetBytes($credential)
+        if ($credentialBytes.Length -lt 1 -or $credentialBytes.Length -gt 65536) {
+            throw 'The API-key payload exceeds the protected handoff limit.'
+        }
+        $writer = New-Object System.IO.BinaryWriter($handoff.Stream, $utf8, $true)
+        $writer.Write([int]$credentialBytes.Length)
+        $writer.Write($credentialBytes)
+        $writer.Flush()
+
+        $acknowledgement = New-Object byte[] 1
+        $acknowledgementTask = $handoff.Stream.ReadAsync($acknowledgement, 0, 1)
+        if (-not $acknowledgementTask.Wait(30000) -or $acknowledgementTask.Result -ne 1 -or $acknowledgement[0] -ne 0xA1) {
+            throw 'The canonical child did not confirm protected credential retrieval.'
+        }
+        [Array]::Clear($acknowledgement, 0, $acknowledgement.Length)
+        $handoff.Stream.WriteByte(0xA2)
+        $handoff.Stream.Flush()
+        $writer.Dispose()
+        $writer = $null
+        $handoff.Stream.Dispose()
+        $handoff.Stream = $null
+        $ApiKeyReference.Value = $null
+        $script:ApiKey = $null
+        $credential = $null
+
+        $process.WaitForExit()
+        $process.Refresh()
+        if ($null -eq $process.ExitCode) {
+            throw 'The canonical child exit code could not be read.'
+        }
+        return [pscustomobject]@{
+            ProcessId = $process.Id
+            ExitCode = [int]$process.ExitCode
+        }
+    } catch {
+        if ($null -ne $process) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill()
+                    $process.WaitForExit()
+                }
+            } catch { }
+        }
+        throw [System.InvalidOperationException]::new(
+            'Protected API-key handoff failed before provider startup. Check local named-pipe access and retry.'
+        )
+    } finally {
+        if ($null -ne $writer) { $writer.Dispose() }
+        if ($null -ne $handoff -and $null -ne $handoff.Stream) { $handoff.Stream.Dispose() }
+        if ($null -ne $credentialBytes) {
+            [Array]::Clear($credentialBytes, 0, $credentialBytes.Length)
+        }
+        $credential = $null
+        $ApiKeyReference.Value = $null
+        $script:ApiKey = $null
+    }
 }
 
 function ConvertTo-SingleQuotedLiteral {
@@ -483,8 +799,75 @@ function Write-BootstrapMessage {
     Write-Output "[info] $Message"
 }
 
+function Get-BootstrapGitResult {
+    param(
+        [Parameter(Mandatory)][string]$RepositoryPath,
+        [Parameter(Mandatory)][string[]]$GitArguments
+    )
+
+    $ErrorActionPreference = 'Continue'
+    $commandOutput = & git -C $RepositoryPath @GitArguments 2>$null | Out-String
+    $commandExitCode = $LASTEXITCODE
+    return [pscustomobject]@{
+        ExitCode = [int]$commandExitCode
+        Output   = $commandOutput.Trim()
+    }
+}
+
+function Invoke-BootstrapGit {
+    param(
+        [Parameter(Mandatory)][string]$RepositoryPath,
+        [Parameter(Mandatory)][string[]]$GitArguments
+    )
+
+    $ErrorActionPreference = 'Continue'
+    & git -C $RepositoryPath @GitArguments 2>$null | Out-Null
+    return [int]$LASTEXITCODE
+}
+
+function Test-BootstrapFullCommitId {
+    param([AllowEmptyString()][string]$Value)
+    return ($Value -match '^(?i:[0-9a-f]{40}|[0-9a-f]{64})$')
+}
+
+function Restore-BootstrapRevision {
+    param(
+        [Parameter(Mandatory)][string]$RepositoryPath,
+        [Parameter(Mandatory)][string]$PriorRevision,
+        [Parameter(Mandatory)][string]$TargetRevision
+    )
+
+    $head = Get-BootstrapGitResult -RepositoryPath $RepositoryPath -GitArguments @('rev-parse', '--verify', 'HEAD^{commit}')
+    $status = Get-BootstrapGitResult -RepositoryPath $RepositoryPath -GitArguments @('status', '--porcelain')
+    if ($head.ExitCode -ne 0 -or $status.ExitCode -ne 0) {
+        return [pscustomobject]@{ Succeeded = $false; Reason = 'Git could not verify the current revision and working tree.' }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($status.Output)) {
+        return [pscustomobject]@{ Succeeded = $false; Reason = 'The working tree changed during bootstrap, so automatic reset was withheld to preserve those files.' }
+    }
+    if ($head.Output -ieq $PriorRevision) {
+        return [pscustomobject]@{ Succeeded = $true; Reason = 'The prior revision remained checked out.' }
+    }
+    if ($head.Output -ine $TargetRevision) {
+        return [pscustomobject]@{ Succeeded = $false; Reason = 'HEAD moved to an unexpected revision, so automatic reset was withheld.' }
+    }
+
+    $resetExitCode = Invoke-BootstrapGit -RepositoryPath $RepositoryPath -GitArguments @('reset', '--hard', $PriorRevision)
+    $restoredHead = Get-BootstrapGitResult -RepositoryPath $RepositoryPath -GitArguments @('rev-parse', '--verify', 'HEAD^{commit}')
+    $restoredStatus = Get-BootstrapGitResult -RepositoryPath $RepositoryPath -GitArguments @('status', '--porcelain')
+    $succeeded = ($resetExitCode -eq 0 -and $restoredHead.ExitCode -eq 0 -and
+        $restoredHead.Output -ieq $PriorRevision -and $restoredStatus.ExitCode -eq 0 -and
+        [string]::IsNullOrWhiteSpace($restoredStatus.Output))
+    $reason = if ($succeeded) { 'The prior revision was restored and verified.' } else { 'Git could not verify a clean restoration.' }
+    return [pscustomobject]@{ Succeeded = $succeeded; Reason = $reason }
+}
+
 function Invoke-Bootstrap {
-    param([string[]]$ForwardArgs)
+    param(
+        [string[]]$ForwardArgs,
+        [AllowEmptyString()][string]$ApiKey,
+        [AllowEmptyString()][string]$BootstrapRevision
+    )
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         if (Get-Command winget -ErrorAction SilentlyContinue) {
             & winget install --id Git.Git -e --silent `
@@ -503,30 +886,59 @@ function Invoke-Bootstrap {
     }
     $canonicalRepoAlreadyExisted = Test-Path -LiteralPath $Script:CanonicalRepo
     if (-not $canonicalRepoAlreadyExisted) {
-        & git clone $Script:RepoUrl $Script:CanonicalRepo
-        if ($LASTEXITCODE -ne 0) { Write-Error 'git clone failed'; exit 3 }
-    } else {
-        $status = & git -C $Script:CanonicalRepo status --porcelain 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) {
-            Write-Error "Unable to inspect canonical install at '$Script:CanonicalRepo' before bootstrap (git status --porcelain failed with exit $LASTEXITCODE)." -ErrorAction Continue
+        $previousErrorActionPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & git clone --no-checkout --no-tags --single-branch --branch $Script:BootstrapBranch `
+                $Script:RepoUrl $Script:CanonicalRepo 2>$null | Out-Null
+            $cloneExitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorActionPreference
+        }
+        if ($cloneExitCode -ne 0) { Write-Error 'git clone failed' -ErrorAction Continue; exit 3 }
+        $pendingMarkerExitCode = Invoke-BootstrapGit -RepositoryPath $Script:CanonicalRepo -GitArguments @(
+            'config', '--local', 'autoresearch.bootstrapPendingRevisionApproval', 'true'
+        )
+        if ($pendingMarkerExitCode -ne 0) {
+            Write-Error "The new canonical clone could not be marked as awaiting revision approval. No checkout or relaunch was started." -ErrorAction Continue
+            exit 3
+        }
+    }
+    $pendingMarkerResult = Get-BootstrapGitResult -RepositoryPath $Script:CanonicalRepo -GitArguments @(
+        'config', '--local', '--get', 'autoresearch.bootstrapPendingRevisionApproval'
+    )
+    if ($pendingMarkerResult.ExitCode -notin @(0, 1)) {
+        Write-Error "Refusing to bootstrap canonical install at '$Script:CanonicalRepo' because its pending-clone state could not be verified." -ErrorAction Continue
+        exit 4
+    }
+    $hasPendingBootstrapClone = ($pendingMarkerResult.ExitCode -eq 0 -and $pendingMarkerResult.Output -ceq 'true')
+    if ($canonicalRepoAlreadyExisted) {
+        $statusResult = Get-BootstrapGitResult -RepositoryPath $Script:CanonicalRepo -GitArguments @('status', '--porcelain')
+        if ($statusResult.ExitCode -ne 0) {
+            Write-Error "Unable to inspect canonical install at '$Script:CanonicalRepo' before bootstrap (git status --porcelain failed with exit $($statusResult.ExitCode))." -ErrorAction Continue
             exit 4
         }
+        $status = $statusResult.Output
         if (-not [string]::IsNullOrWhiteSpace($status)) {
             $dirtyEntries = @(
                 $status -split "\r?\n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
             )
-            Write-Error "Refusing to bootstrap canonical install at '$Script:CanonicalRepo' because it has local changes. Commit, stash, or clean the tree before re-running." -ErrorAction Continue
-            foreach ($entry in $dirtyEntries) {
-                Write-BootstrapMessage "  $entry"
+            $isPendingNoCheckout = ($hasPendingBootstrapClone -and
+                -not (Test-Path -LiteralPath $Script:CanonicalScript -PathType Leaf) -and
+                @($dirtyEntries | Where-Object { $_ -notmatch '^( D |D  )' }).Count -eq 0)
+            if (-not $isPendingNoCheckout) {
+                Write-Error "Refusing to bootstrap canonical install at '$Script:CanonicalRepo' because it has local changes. Commit, stash, or clean the tree before re-running." -ErrorAction Continue
+                foreach ($entry in $dirtyEntries) {
+                    Write-BootstrapMessage "  $entry"
+                }
+                exit 4
             }
-            exit 4
         }
     }
-
     $expectedCanonicalRepo = [System.IO.Path]::GetFullPath($Script:CanonicalRepo).TrimEnd([char[]]@([char]92, [char]47))
-    $topLevelOutput = & git -C $Script:CanonicalRepo rev-parse --show-toplevel 2>&1 | Out-String
-    $topLevelExitCode = $LASTEXITCODE
-    $observedTopLevel = $topLevelOutput.Trim()
+    $topLevelResult = Get-BootstrapGitResult -RepositoryPath $Script:CanonicalRepo -GitArguments @('rev-parse', '--show-toplevel')
+    $topLevelExitCode = $topLevelResult.ExitCode
+    $observedTopLevel = $topLevelResult.Output
     $normalizedTopLevel = $null
     if (-not [string]::IsNullOrWhiteSpace($observedTopLevel)) {
         try {
@@ -541,17 +953,18 @@ function Invoke-Bootstrap {
         exit 4
     }
 
-    $branchOutput = & git -C $Script:CanonicalRepo rev-parse --abbrev-ref HEAD 2>&1 | Out-String
-    $branchExitCode = $LASTEXITCODE
-    $observedBranch = $branchOutput.Trim()
+    $branchResult = Get-BootstrapGitResult -RepositoryPath $Script:CanonicalRepo -GitArguments @('rev-parse', '--abbrev-ref', 'HEAD')
+    $branchExitCode = $branchResult.ExitCode
+    $observedBranch = $branchResult.Output
     if ($branchExitCode -ne 0 -or $observedBranch -cne $Script:BootstrapBranch) {
         $displayBranch = if ([string]::IsNullOrWhiteSpace($observedBranch)) { '<empty>' } else { $observedBranch }
         Write-Error "Refusing to bootstrap canonical install at '$Script:CanonicalRepo' because its current branch does not match the approved release branch. Expected '$Script:BootstrapBranch'; observed '$displayBranch' (git exit $branchExitCode)." -ErrorAction Continue
         exit 4
     }
 
-    $originOutput = & git -C $Script:CanonicalRepo remote get-url --all origin 2>&1 | Out-String
-    $originExitCode = $LASTEXITCODE
+    $originResult = Get-BootstrapGitResult -RepositoryPath $Script:CanonicalRepo -GitArguments @('remote', 'get-url', '--all', 'origin')
+    $originOutput = $originResult.Output
+    $originExitCode = $originResult.ExitCode
     $origins = @(
         $originOutput -split "\r?\n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
     )
@@ -561,16 +974,146 @@ function Invoke-Bootstrap {
         exit 4
     }
 
-    if ($canonicalRepoAlreadyExisted) {
-        & git -C $Script:CanonicalRepo pull --ff-only origin $Script:BootstrapBranch | Out-Null
-        $pullExitCode = $LASTEXITCODE
-        if ($pullExitCode -ne 0) { Write-Error "git pull --ff-only failed for '$Script:CanonicalRepo' (exit $pullExitCode)" -ErrorAction Continue; exit 3 }
+    $headResult = Get-BootstrapGitResult -RepositoryPath $Script:CanonicalRepo -GitArguments @('rev-parse', '--verify', 'HEAD^{commit}')
+    $currentHead = $headResult.Output.ToLowerInvariant()
+    $hasPriorRevision = ($headResult.ExitCode -eq 0 -and (Test-BootstrapFullCommitId -Value $currentHead))
+    $canonicalScriptExists = Test-Path -LiteralPath $Script:CanonicalScript -PathType Leaf
+    if ($hasPendingBootstrapClone -and -not $canonicalScriptExists) { $hasPriorRevision = $false }
+    if ($canonicalRepoAlreadyExisted -and -not $hasPriorRevision -and
+        -not ($hasPendingBootstrapClone -and -not $canonicalScriptExists)) {
+        Write-Error "Refusing to bootstrap canonical install at '$Script:CanonicalRepo' because its current full commit ID could not be verified." -ErrorAction Continue
+        exit 4
+    }
+    if (-not $hasPriorRevision) { $currentHead = '' }
+
+    $fetchExitCode = Invoke-BootstrapGit -RepositoryPath $Script:CanonicalRepo -GitArguments @(
+        'fetch', '--no-tags', '--no-recurse-submodules', 'origin', $Script:BootstrapBranch
+    )
+    if ($fetchExitCode -ne 0) {
+        Write-Error "git fetch origin $Script:BootstrapBranch failed for '$Script:CanonicalRepo' (exit $fetchExitCode). Current commit remains '$currentHead'; no relaunch was started." -ErrorAction Continue
+        exit 3
+    }
+
+    $targetResult = Get-BootstrapGitResult -RepositoryPath $Script:CanonicalRepo -GitArguments @('rev-parse', '--verify', 'FETCH_HEAD^{commit}')
+    $targetHead = $targetResult.Output.ToLowerInvariant()
+    if ($targetResult.ExitCode -ne 0 -or -not (Test-BootstrapFullCommitId -Value $targetHead)) {
+        Write-Error "Refusing to bootstrap canonical install at '$Script:CanonicalRepo' because the fetched origin/$Script:BootstrapBranch commit could not be verified. Current commit is '$currentHead'; no relaunch was started." -ErrorAction Continue
+        exit 4
+    }
+
+    if (-not (Test-BootstrapFullCommitId -Value $BootstrapRevision)) {
+        Write-Error "Refusing to bootstrap canonical install at '$Script:CanonicalRepo': expected a full reviewed commit SHA. Current commit is '$currentHead'; fetched target is '$targetHead'. Review that target and retry with -BootstrapRevision '$targetHead' or set AUTORESEARCH_BOOTSTRAP_REVISION. No relaunch was started." -ErrorAction Continue
+        exit 4
+    }
+    $approvedRevision = $BootstrapRevision.ToLowerInvariant()
+    if ($approvedRevision -cne $targetHead) {
+        Write-Error "Refusing to bootstrap canonical install at '$Script:CanonicalRepo': the supplied full revision does not match origin/$Script:BootstrapBranch. Current commit is '$currentHead'; fetched target is '$targetHead'. Review the target and update the pin before retrying. No relaunch was started." -ErrorAction Continue
+        exit 4
+    }
+
+    $needsCheckout = -not (Test-Path -LiteralPath $Script:CanonicalScript -PathType Leaf)
+    if ($canonicalRepoAlreadyExisted -and $hasPriorRevision -and $currentHead -cne $targetHead) {
+        $ancestorExitCode = Invoke-BootstrapGit -RepositoryPath $Script:CanonicalRepo -GitArguments @(
+            'merge-base', '--is-ancestor', $currentHead, $targetHead
+        )
+        if ($ancestorExitCode -ne 0) {
+            Write-Error "Refusing to update canonical install at '$Script:CanonicalRepo': target '$targetHead' is not a fast-forward from current commit '$currentHead'. No relaunch was started." -ErrorAction Continue
+            exit 4
+        }
+    }
+
+    $knownGoodRef = 'refs/autoresearch/bootstrap/known-good'
+    $recordedRevision = if ($hasPriorRevision) { $currentHead } else { $targetHead }
+    $recordExitCode = Invoke-BootstrapGit -RepositoryPath $Script:CanonicalRepo -GitArguments @(
+        'update-ref', $knownGoodRef, $recordedRevision
+    )
+    if ($recordExitCode -ne 0) {
+        Write-Error "Could not record the known-good canonical commit '$recordedRevision' at '$knownGoodRef'. No update or relaunch was started." -ErrorAction Continue
+        exit 3
+    }
+
+    if ($needsCheckout) {
+        $checkoutExitCode = Invoke-BootstrapGit -RepositoryPath $Script:CanonicalRepo -GitArguments @('checkout', $Script:BootstrapBranch)
+        if ($checkoutExitCode -ne 0) {
+            Write-Error "The approved commit '$targetHead' is retained at '$knownGoodRef', but its initial checkout failed. Run git -C `"$Script:CanonicalRepo`" checkout $Script:BootstrapBranch after reviewing the working tree. No relaunch was started." -ErrorAction Continue
+            exit 3
+        }
+    } elseif ($currentHead -cne $targetHead) {
+        $mergeExitCode = Invoke-BootstrapGit -RepositoryPath $Script:CanonicalRepo -GitArguments @(
+            'merge', '--ff-only', '--no-edit', $targetHead
+        )
+        if ($mergeExitCode -ne 0) {
+            $rollback = Restore-BootstrapRevision -RepositoryPath $Script:CanonicalRepo `
+                -PriorRevision $recordedRevision -TargetRevision $targetHead
+            if ($rollback.Succeeded) {
+                Write-Error "Bootstrap update to '$targetHead' failed (git exit $mergeExitCode). Restored prior commit '$recordedRevision'; recovery ref '$knownGoodRef' remains available. No relaunch was started." -ErrorAction Continue
+                exit 3
+            }
+            Write-Error "Bootstrap update to '$targetHead' failed (git exit $mergeExitCode), and automatic rollback was not completed: $($rollback.Reason) Prior commit '$recordedRevision' remains at '$knownGoodRef'. After reviewing the working tree, recover with: git -C `"$Script:CanonicalRepo`" reset --hard $recordedRevision. No relaunch was started." -ErrorAction Continue
+            exit 6
+        }
+    }
+
+    $updatedHead = Get-BootstrapGitResult -RepositoryPath $Script:CanonicalRepo -GitArguments @('rev-parse', '--verify', 'HEAD^{commit}')
+    $updatedStatus = Get-BootstrapGitResult -RepositoryPath $Script:CanonicalRepo -GitArguments @('status', '--porcelain')
+    if ($updatedHead.ExitCode -ne 0 -or $updatedHead.Output -ine $targetHead -or
+        $updatedStatus.ExitCode -ne 0 -or -not [string]::IsNullOrWhiteSpace($updatedStatus.Output)) {
+        $rollback = Restore-BootstrapRevision -RepositoryPath $Script:CanonicalRepo `
+            -PriorRevision $recordedRevision -TargetRevision $targetHead
+        if ($rollback.Succeeded) {
+            Write-Error "Bootstrap verification failed for target '$targetHead'. Restored prior commit '$recordedRevision'; recovery ref '$knownGoodRef' remains available. No relaunch was started." -ErrorAction Continue
+            exit 3
+        }
+        Write-Error "Bootstrap verification failed for target '$targetHead', and automatic rollback was not completed: $($rollback.Reason) Prior commit '$recordedRevision' remains at '$knownGoodRef'. After reviewing the working tree, recover with: git -C `"$Script:CanonicalRepo`" reset --hard $recordedRevision. No relaunch was started." -ErrorAction Continue
+        exit 6
+    }
+    if ($hasPendingBootstrapClone) {
+        $clearPendingMarkerExitCode = Invoke-BootstrapGit -RepositoryPath $Script:CanonicalRepo -GitArguments @(
+            'config', '--local', '--unset', 'autoresearch.bootstrapPendingRevisionApproval'
+        )
+        if ($clearPendingMarkerExitCode -ne 0) {
+            Write-Error "The approved revision '$targetHead' is checked out and verified, but its pending-clone marker could not be cleared. No relaunch was started." -ErrorAction Continue
+            exit 3
+        }
+    }
+    if ($hasPriorRevision) {
+        Write-BootstrapMessage "Verified bootstrap target '$targetHead'; prior commit '$recordedRevision' is recoverable at '$knownGoodRef'."
+    } else {
+        Write-BootstrapMessage "Verified initial bootstrap target '$targetHead'; it is recoverable at '$knownGoodRef'."
     }
     $pwshCmd = Get-Command pwsh.exe -ErrorAction SilentlyContinue
     if (-not $pwshCmd) { $pwshCmd = Get-Command powershell.exe -ErrorAction Stop }
     $argList = @('-NoProfile','-ExecutionPolicy','Bypass','-File', $Script:CanonicalScript) + $ForwardArgs
-    $p = Start-Process -FilePath $pwshCmd.Source -ArgumentList $argList -NoNewWindow -PassThru -Wait
+    if (-not [string]::IsNullOrWhiteSpace($ApiKey)) {
+        try {
+            $p = Start-ProtectedApiKeyChild -FilePath $pwshCmd.Source -ArgumentList $argList `
+                -ApiKeyReference ([ref]$ApiKey) -PipeEnvironmentVariable $Script:ApiKeyPipeEnvironmentVariable
+            $ApiKey = $null
+            $script:ApiKey = $null
+        } catch {
+            Write-Error $_.Exception.Message -ErrorAction Continue
+            exit 5
+        } finally {
+            $ApiKey = $null
+            $script:ApiKey = $null
+        }
+    } else {
+        $p = Start-Process -FilePath $pwshCmd.Source -ArgumentList $argList -NoNewWindow -PassThru -Wait
+    }
     exit $p.ExitCode
+}
+
+if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($Script:ApiKeyPipeEnvironmentVariable, 'Process'))) {
+    $pendingApiKeyPipe = [Environment]::GetEnvironmentVariable($Script:ApiKeyPipeEnvironmentVariable, 'Process')
+    [Environment]::SetEnvironmentVariable($Script:ApiKeyPipeEnvironmentVariable, $null, 'Process')
+    try {
+        $ApiKey = Receive-ProtectedApiKey -PipeName $pendingApiKeyPipe
+    } catch {
+        Write-Error 'The protected API-key handoff could not be completed. Provider startup was blocked. Verify local named-pipe access and retry.' -ErrorAction Continue
+        exit 5
+    } finally {
+        $pendingApiKeyPipe = $null
+    }
 }
 
 if (-not (Test-TruthyEnvValue $env:AUTORESEARCH_DOT_SOURCE_ONLY)) {
@@ -578,7 +1121,8 @@ if (-not (Test-TruthyEnvValue $env:AUTORESEARCH_DOT_SOURCE_ONLY)) {
         if ($NoBootstrap) {
             Write-BootstrapMessage "-NoBootstrap was supplied; skipping canonical bootstrap and relaunch for target '$Script:CanonicalRepo'."
         } else {
-            Invoke-Bootstrap -ForwardArgs (ConvertTo-ForwardArgs $PSBoundParameters)
+            Invoke-Bootstrap -ForwardArgs (ConvertTo-ForwardArgs $PSBoundParameters) -ApiKey $ApiKey `
+                -BootstrapRevision $BootstrapRevision
         }
     }
 }
@@ -889,6 +1433,462 @@ function Initialize-LauncherStorage {
     }
 }
 
+function Get-AggregateLogArchivePaths {
+    param([string]$AggregateLogPath = $Script:AggregateLog)
+
+    $directory = Split-Path -Parent $AggregateLogPath
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) { return @() }
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($AggregateLogPath)
+    return @(Get-ChildItem -LiteralPath $directory -Filter "$stem-archive-*.jsonl" -File -ErrorAction Stop |
+        Sort-Object -Property Name -Descending)
+}
+
+function Get-AggregateLogMutexName {
+    param([string]$AggregateLogPath = $Script:AggregateLog)
+
+    $canonicalPath = [System.IO.Path]::GetFullPath($AggregateLogPath).TrimEnd('\', '/').ToUpperInvariant()
+    $pathBytes = [System.Text.Encoding]::UTF8.GetBytes($canonicalPath)
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = [System.BitConverter]::ToString($algorithm.ComputeHash($pathBytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        [System.Array]::Clear($pathBytes, 0, $pathBytes.Length)
+        $algorithm.Dispose()
+    }
+
+    return "Global\myTechToday.Autoresearch.AggregateLog.$hash"
+}
+
+function Move-AggregateLogFile {
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$Destination
+    )
+
+    [System.IO.File]::Move($Source, $Destination)
+}
+
+function Replace-AggregateLogFile {
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$Destination
+    )
+
+    $backupPath = "$Destination.compact-backup.tmp"
+    if (Test-Path -LiteralPath $backupPath) {
+        throw 'A previous aggregate compaction recovery copy is still present.'
+    }
+    [System.IO.File]::Replace($Source, $Destination, $backupPath)
+    try {
+        [System.IO.File]::Delete($backupPath)
+    } catch {
+        throw 'Aggregate compaction installed the bounded file but could not remove its recovery copy.'
+    }
+}
+
+function Write-AggregateLogLineToFile {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Line,
+        [switch]$CreateOrReplace
+    )
+
+    $mode = if ($CreateOrReplace) { [System.IO.FileMode]::Create } else { [System.IO.FileMode]::Append }
+    $payload = [System.Text.Encoding]::UTF8.GetBytes($Line + [System.Environment]::NewLine)
+    $stream = [System.IO.FileStream]::new(
+        $Path,
+        $mode,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::Read
+    )
+    try {
+        $stream.Write($payload, 0, $payload.Length)
+        $stream.Flush()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-AggregateLogRetentionPlan {
+    param(
+        [object[]]$ArchivePaths = @(),
+        [string]$NewArchivePath,
+        [int]$RetentionCount = $Script:AggregateLogArchiveRetentionCount
+    )
+
+    $paths = @($ArchivePaths | ForEach-Object {
+        if ($_ -is [System.IO.FileInfo]) { $_.FullName } else { [string]$_ }
+    })
+    if (-not [string]::IsNullOrWhiteSpace($NewArchivePath)) { $paths += $NewArchivePath }
+    $orderedPaths = @($paths | Sort-Object -Descending)
+    $plannedPrunePaths = @($orderedPaths | Select-Object -Skip $RetentionCount)
+
+    return [pscustomobject]@{
+        ArchivePaths       = $orderedPaths
+        PlannedPrunePaths  = $plannedPrunePaths
+        RetentionCount     = $RetentionCount
+    }
+}
+
+function New-AggregateLogArchivePath {
+    param([string]$AggregateLogPath = $Script:AggregateLog)
+
+    $directory = Split-Path -Parent $AggregateLogPath
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($AggregateLogPath)
+    $stamp = [System.DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ')
+    $suffix = [System.Guid]::NewGuid().ToString('N')
+    return Join-Path $directory "$stem-archive-$stamp-$suffix.jsonl"
+}
+
+function New-AggregateContinuationLine {
+    param(
+        [Parameter(Mandatory)][string]$SourceArchiveName,
+        [long]$SourceBytes = 0,
+        [string[]]$PlannedPrunePaths = @(),
+        [string]$Kind = 'size-rotation'
+    )
+
+    $plannedNames = @($PlannedPrunePaths | ForEach-Object { [System.IO.Path]::GetFileName($_) })
+    $record = [ordered]@{
+        ts       = [System.DateTime]::UtcNow.ToString('o')
+        level    = 'info'
+        msg      = 'Aggregate log continued after size-based rotation.'
+        rotation = [ordered]@{
+            kind           = $Kind
+            continuedFrom  = $SourceArchiveName
+            archivedBytes  = $SourceBytes
+            retention      = [ordered]@{
+                phase         = 'planned'
+                retentionCount = $Script:AggregateLogArchiveRetentionCount
+                plannedDelete = $plannedNames
+            }
+        }
+    }
+    return $record | ConvertTo-Json -Compress -Depth 8
+}
+
+function New-AggregateRetentionOutcomeLine {
+    param(
+        [string[]]$PlannedPrunePaths = @(),
+        [string[]]$DeletedNames = @(),
+        [string[]]$FailedNames = @(),
+        [string]$Reason = 'size-rotation'
+    )
+
+    $record = [ordered]@{
+        ts        = [System.DateTime]::UtcNow.ToString('o')
+        level     = if ($FailedNames.Count -gt 0) { 'warn' } else { 'info' }
+        msg       = 'Aggregate log archive retention completed.'
+        retention = [ordered]@{
+            phase         = 'completed'
+            reason        = $Reason
+            retentionCount = $Script:AggregateLogArchiveRetentionCount
+            plannedDelete = @($PlannedPrunePaths | ForEach-Object { [System.IO.Path]::GetFileName($_) })
+            deleted       = @($DeletedNames)
+            failed        = @($FailedNames)
+        }
+    }
+    return $record | ConvertTo-Json -Compress -Depth 8
+}
+
+function Complete-AggregateLogRetention {
+    param(
+        [string[]]$PlannedPrunePaths = @(),
+        [string]$Reason = 'size-rotation'
+    )
+
+    $deleted = New-Object System.Collections.Generic.List[string]
+    $failed = New-Object System.Collections.Generic.List[string]
+    foreach ($path in $PlannedPrunePaths) {
+        $name = [System.IO.Path]::GetFileName($path)
+        try {
+            if (Test-Path -LiteralPath $path) {
+                Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+                $deleted.Add($name) | Out-Null
+            }
+        } catch {
+            $failed.Add($name) | Out-Null
+        }
+    }
+
+    $summaryLine = New-AggregateRetentionOutcomeLine -PlannedPrunePaths $PlannedPrunePaths `
+        -DeletedNames @($deleted) -FailedNames @($failed) -Reason $Reason
+    Write-AggregateLogLineToFile -Path $Script:AggregateLog -Line $summaryLine
+
+    if ($failed.Count -gt 0) {
+        throw 'Aggregate log archive retention failed; extra diagnostics were retained. Check log-directory permissions and retry.'
+    }
+    return [pscustomobject]@{
+        Planned = @($PlannedPrunePaths | ForEach-Object { [System.IO.Path]::GetFileName($_) })
+        Deleted = @($deleted)
+        Failed  = @($failed)
+    }
+}
+
+function Get-AggregateLogBoundedLine {
+    param(
+        [Parameter(Mandatory)][string]$Line,
+        [Parameter(Mandatory)][long]$MaxBytes,
+        [bool]$HasPerRunLog = $false
+    )
+
+    $newlineBytes = [System.Text.Encoding]::UTF8.GetByteCount([System.Environment]::NewLine)
+    $lineBytes = [System.Text.Encoding]::UTF8.GetByteCount($Line) + $newlineBytes
+    $controlReserve = [System.Math]::Min([long]2048, [long][System.Math]::Max(256, [System.Math]::Floor($MaxBytes / 2)))
+    if ($lineBytes -le ($MaxBytes - $controlReserve)) { return $Line }
+
+    $timestamp = [System.DateTime]::UtcNow.ToString('o')
+    $level = 'warn'
+    try {
+        $sourceRecord = ConvertFrom-Json -InputObject $Line -ErrorAction Stop
+        if (-not [string]::IsNullOrWhiteSpace([string]$sourceRecord.ts)) { $timestamp = [string]$sourceRecord.ts }
+        if ($sourceRecord.level -in @('info', 'warn', 'error', 'stdout', 'stderr', 'debug')) { $level = [string]$sourceRecord.level }
+    } catch {
+        # Keep the bounded fallback independent of malformed source data.
+    }
+
+    $summary = [ordered]@{
+        ts             = $timestamp
+        level          = $level
+        msg            = 'Aggregate event exceeded the aggregate record limit.'
+        truncated      = $true
+        detailsInPerRun = $HasPerRunLog
+    }
+    $summaryLine = $summary | ConvertTo-Json -Compress -Depth 4
+    if (([System.Text.Encoding]::UTF8.GetByteCount($summaryLine) + $newlineBytes) -gt $MaxBytes) {
+        throw 'The aggregate log size limit is too small for a valid summary record.'
+    }
+    return $summaryLine
+}
+
+function Compact-AggregateLogIfNeeded {
+    param(
+        [string]$AggregateLogPath = $Script:AggregateLog,
+        [long]$MaxBytes = $Script:AggregateLogMaxBytes
+    )
+
+    $backupPath = "$AggregateLogPath.compact-backup.tmp"
+    if (Test-Path -LiteralPath $backupPath -PathType Leaf) {
+        try {
+            [System.IO.File]::Delete($backupPath)
+        } catch {
+            throw 'Aggregate compaction recovery copy could not be removed; no new aggregate record was written.'
+        }
+    }
+    if (-not (Test-Path -LiteralPath $AggregateLogPath -PathType Leaf)) { return }
+    $originalBytes = [long](Get-Item -LiteralPath $AggregateLogPath -ErrorAction Stop).Length
+    if ($originalBytes -le $MaxBytes) { return }
+
+    $newlineBytes = [System.Text.Encoding]::UTF8.GetByteCount([System.Environment]::NewLine)
+    $tailBudget = [long][System.Math]::Floor($MaxBytes * 0.45)
+    if ($tailBudget -lt 1) { throw 'The aggregate log size limit is too small to compact safely.' }
+    $tail = New-Object 'System.Collections.Generic.List[object]'
+    $tailBytes = [long]0
+    $droppedRecords = [long]0
+    $invalidRecords = [long]0
+    $latestFailureTs = $null
+    $reader = [System.IO.StreamReader]::new($AggregateLogPath, [System.Text.Encoding]::UTF8, $true)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $lineBytes = [System.Text.Encoding]::UTF8.GetByteCount($line) + $newlineBytes
+            try {
+                $parsed = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+            } catch {
+                $invalidRecords++
+                continue
+            }
+            if ([string]$parsed.level -eq 'error') { $latestFailureTs = [string]$parsed.ts }
+            if ($lineBytes -gt $tailBudget) {
+                $droppedRecords++
+                continue
+            }
+            $tail.Add([pscustomobject]@{ Line = $line; Bytes = $lineBytes }) | Out-Null
+            $tailBytes += $lineBytes
+            while ($tailBytes -gt $tailBudget -and $tail.Count -gt 0) {
+                $tailBytes -= [long]$tail[0].Bytes
+                $tail.RemoveAt(0)
+                $droppedRecords++
+            }
+        }
+    } finally {
+        $reader.Dispose()
+    }
+
+    $latestFailure = if ($latestFailureTs) {
+        [ordered]@{ ts = $latestFailureTs; level = 'error'; msg = 'See the retained per-run failure log for full details.' }
+    } else { $null }
+    $markerTs = if ($tail.Count -gt 0) {
+        try { [string]((ConvertFrom-Json -InputObject $tail[0].Line -ErrorAction Stop).ts) } catch { [System.DateTime]::UtcNow.ToString('o') }
+    } else { [System.DateTime]::UtcNow.ToString('o') }
+
+    while ($true) {
+        $marker = [ordered]@{
+            ts       = $markerTs
+            level    = 'warn'
+            msg      = 'Earlier aggregate history was compacted to the configured size limit.'
+            rotation = [ordered]@{
+                kind                = 'legacy-compaction'
+                previousBytes       = $originalBytes
+                droppedRecords      = $droppedRecords
+                invalidRecords      = $invalidRecords
+                latestFailure       = $latestFailure
+            }
+        }
+        $markerLine = $marker | ConvertTo-Json -Compress -Depth 8
+        $totalBytes = [System.Text.Encoding]::UTF8.GetByteCount($markerLine) + $newlineBytes + $tailBytes
+        if ($totalBytes -le $MaxBytes -or $tail.Count -eq 0) { break }
+        $tailBytes -= [long]$tail[0].Bytes
+        $tail.RemoveAt(0)
+        $droppedRecords++
+        $markerTs = if ($tail.Count -gt 0) {
+            try { [string]((ConvertFrom-Json -InputObject $tail[0].Line -ErrorAction Stop).ts) } catch { [System.DateTime]::UtcNow.ToString('o') }
+        } else { [System.DateTime]::UtcNow.ToString('o') }
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add($markerLine) | Out-Null
+    foreach ($entry in $tail) { $lines.Add([string]$entry.Line) | Out-Null }
+    $content = [string]::Join([System.Environment]::NewLine, $lines) + [System.Environment]::NewLine
+    $temporaryPath = "$AggregateLogPath.compact.tmp"
+    try {
+        [System.IO.File]::WriteAllText($temporaryPath, $content, [System.Text.UTF8Encoding]::new($false))
+        Replace-AggregateLogFile -Source $temporaryPath -Destination $AggregateLogPath
+    } catch {
+        try { if (Test-Path -LiteralPath $temporaryPath) { [System.IO.File]::Delete($temporaryPath) } } catch { }
+        throw 'Aggregate log compaction failed; the active file or a recoverable copy remains. Check log-directory permissions and free space.'
+    }
+}
+
+function Restore-AggregateLogHandoff {
+    param([string]$AggregateLogPath = $Script:AggregateLog)
+
+    if (Test-Path -LiteralPath $AggregateLogPath -PathType Leaf) { return }
+    $temporaryPath = "$AggregateLogPath.rotation.tmp"
+    if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
+        Move-AggregateLogFile -Source $temporaryPath -Destination $AggregateLogPath
+        return
+    }
+
+    $archives = @(Get-AggregateLogArchivePaths -AggregateLogPath $AggregateLogPath)
+    if ($archives.Count -eq 0) { return }
+    $archive = $archives[0]
+    $marker = New-AggregateContinuationLine -SourceArchiveName $archive.Name -SourceBytes $archive.Length `
+        -PlannedPrunePaths @() -Kind 'recovered-handoff'
+    Write-AggregateLogLineToFile -Path $AggregateLogPath -Line $marker -CreateOrReplace
+}
+
+function Invoke-AggregateLogRotation {
+    param(
+        [Parameter(Mandatory)][string]$NextLine,
+        [string]$AggregateLogPath = $Script:AggregateLog
+    )
+
+    $archives = @(Get-AggregateLogArchivePaths -AggregateLogPath $AggregateLogPath)
+    if ($archives.Count -gt $Script:AggregateLogArchiveRetentionCount) {
+        throw 'Aggregate log retention cleanup is pending; no new rotation was started.'
+    }
+
+    $archivePath = New-AggregateLogArchivePath -AggregateLogPath $AggregateLogPath
+    $retentionPlan = Get-AggregateLogRetentionPlan -ArchivePaths $archives -NewArchivePath $archivePath `
+        -RetentionCount $Script:AggregateLogArchiveRetentionCount
+    $sourceBytes = [long](Get-Item -LiteralPath $AggregateLogPath -ErrorAction Stop).Length
+    $markerLine = New-AggregateContinuationLine -SourceArchiveName (Split-Path -Leaf $archivePath) `
+        -SourceBytes $sourceBytes -PlannedPrunePaths $retentionPlan.PlannedPrunePaths
+    $newlineBytes = [System.Text.Encoding]::UTF8.GetByteCount([System.Environment]::NewLine)
+    $handoffBytes = [System.Text.Encoding]::UTF8.GetByteCount($markerLine) + $newlineBytes +
+        [System.Text.Encoding]::UTF8.GetByteCount($NextLine) + $newlineBytes
+    if ($handoffBytes -gt $Script:AggregateLogMaxBytes) {
+        throw 'Aggregate rotation marker and pending record exceed the configured segment limit.'
+    }
+
+    $temporaryPath = "$AggregateLogPath.rotation.tmp"
+    Write-AggregateLogLineToFile -Path $temporaryPath -Line $markerLine -CreateOrReplace
+    $sourceMoved = $false
+    try {
+        Move-AggregateLogFile -Source $AggregateLogPath -Destination $archivePath
+        $sourceMoved = $true
+        Move-AggregateLogFile -Source $temporaryPath -Destination $AggregateLogPath
+    } catch {
+        $restored = -not $sourceMoved
+        if ($sourceMoved -and -not (Test-Path -LiteralPath $AggregateLogPath)) {
+            try {
+                Move-AggregateLogFile -Source $archivePath -Destination $AggregateLogPath
+                $restored = $true
+            } catch {
+                $restored = $false
+            }
+        }
+        if ($restored) {
+            try { if (Test-Path -LiteralPath $temporaryPath) { [System.IO.File]::Delete($temporaryPath) } } catch { }
+            throw 'Aggregate rotation handoff failed; the prior aggregate file remains available.'
+        }
+        throw "Aggregate rotation handoff failed; the prior diagnostics remain in recoverable archive '$([System.IO.Path]::GetFileName($archivePath))'."
+    }
+
+    Complete-AggregateLogRetention -PlannedPrunePaths $retentionPlan.PlannedPrunePaths -Reason 'size-rotation' | Out-Null
+}
+
+function Add-AggregateLogEntry {
+    param(
+        [Parameter(Mandatory)][string]$Line,
+        [bool]$HasPerRunLog = $false
+    )
+
+    $mutex = $null
+    $ownsMutex = $false
+    try {
+        $maxBytes = [long]$Script:AggregateLogMaxBytes
+        if ($maxBytes -lt 512) { throw 'Aggregate log size limit must be at least 512 bytes.' }
+        if ($Script:AggregateLogArchiveRetentionCount -lt 0) { throw 'Aggregate log archive retention cannot be negative.' }
+
+        $mutexName = Get-AggregateLogMutexName -AggregateLogPath $Script:AggregateLog
+        $mutex = [System.Threading.Mutex]::new($false, $mutexName)
+        try {
+            $ownsMutex = $mutex.WaitOne([int]$Script:AggregateLogMutexWaitMilliseconds)
+        } catch [System.Threading.AbandonedMutexException] {
+            $ownsMutex = $true
+        }
+        if (-not $ownsMutex) { throw 'Aggregate log writer coordination timed out.' }
+
+        Restore-AggregateLogHandoff -AggregateLogPath $Script:AggregateLog
+        $archives = @(Get-AggregateLogArchivePaths -AggregateLogPath $Script:AggregateLog)
+        if ($archives.Count -gt $Script:AggregateLogArchiveRetentionCount) {
+            $pendingPlan = Get-AggregateLogRetentionPlan -ArchivePaths $archives `
+                -RetentionCount $Script:AggregateLogArchiveRetentionCount
+            Complete-AggregateLogRetention -PlannedPrunePaths $pendingPlan.PlannedPrunePaths `
+                -Reason 'retry-pending-retention' | Out-Null
+            $archives = @(Get-AggregateLogArchivePaths -AggregateLogPath $Script:AggregateLog)
+            if ($archives.Count -gt $Script:AggregateLogArchiveRetentionCount) {
+                throw 'Aggregate log retention remains above its configured limit.'
+            }
+        }
+
+        Compact-AggregateLogIfNeeded -AggregateLogPath $Script:AggregateLog -MaxBytes $maxBytes
+        $boundedLine = Get-AggregateLogBoundedLine -Line $Line -MaxBytes $maxBytes -HasPerRunLog $HasPerRunLog
+        $newlineBytes = [System.Text.Encoding]::UTF8.GetByteCount([System.Environment]::NewLine)
+        $lineBytes = [System.Text.Encoding]::UTF8.GetByteCount($boundedLine) + $newlineBytes
+        $currentBytes = if (Test-Path -LiteralPath $Script:AggregateLog -PathType Leaf) {
+            [long](Get-Item -LiteralPath $Script:AggregateLog -ErrorAction Stop).Length
+        } else { [long]0 }
+
+        if ($currentBytes -gt 0 -and ($currentBytes + $lineBytes) -gt $maxBytes) {
+            Invoke-AggregateLogRotation -NextLine $boundedLine -AggregateLogPath $Script:AggregateLog
+            $currentBytes = [long](Get-Item -LiteralPath $Script:AggregateLog -ErrorAction Stop).Length
+        }
+        if (($currentBytes + $lineBytes) -gt $maxBytes) {
+            throw 'Aggregate log record cannot fit within the configured segment limit.'
+        }
+        Write-AggregateLogLineToFile -Path $Script:AggregateLog -Line $boundedLine
+    } catch {
+        $safeMessage = 'Aggregate launcher log write or rotation failed. Existing diagnostics remain in the active file or a recoverable archive. Check log permissions and free space, then retry.'
+        Write-Host "[error] $safeMessage" -ForegroundColor Red
+        throw [System.IO.IOException]::new($safeMessage)
+    } finally {
+        if ($ownsMutex -and $null -ne $mutex) { $mutex.ReleaseMutex() }
+        if ($null -ne $mutex) { $mutex.Dispose() }
+    }
+}
+
 function Write-Json {
     param(
         [ValidateSet('info', 'warn', 'error', 'stdout', 'stderr', 'debug')][string]$Level,
@@ -922,7 +1922,7 @@ function Write-Json {
             }
         }
     }
-    Add-Content -LiteralPath $Script:AggregateLog -Value $line -Encoding UTF8
+    Add-AggregateLogEntry -Line $line -HasPerRunLog ([bool]$Script:RunLogPath)
     if ($Script:RunLogPath) {
         Add-Content -LiteralPath $Script:RunLogPath -Value $line -Encoding UTF8
     }
@@ -1830,6 +2830,199 @@ function Get-ProviderApiKeyEnvironmentName {
     }
 }
 
+function Get-CurrentWindowsUserSid {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($null -eq $identity -or $null -eq $identity.User) {
+        throw 'The current Windows user SID could not be identified.'
+    }
+    return $identity.User.Value
+}
+
+function Get-ScheduledCredentialTarget {
+    param([Parameter(Mandatory)][ValidateSet('openai', 'anthropic', 'azure')][string]$ProviderName)
+    return '{0}/{1}' -f $Script:ScheduledCredentialTargetPrefix, $ProviderName.ToLowerInvariant()
+}
+
+function Read-WindowsGenericCredential {
+    param([Parameter(Mandatory)][string]$Target)
+
+    if (-not ('Autoresearch.Security.WindowsCredentialManager' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+namespace Autoresearch.Security {
+    public sealed class WindowsGenericCredential {
+        public string Target { get; set; }
+        public string UserName { get; set; }
+        public string Secret { get; set; }
+        public uint Persistence { get; set; }
+    }
+
+    public static class WindowsCredentialManager {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct NativeCredential {
+            public uint Flags;
+            public uint Type;
+            public IntPtr TargetName;
+            public IntPtr Comment;
+            public long LastWritten;
+            public uint CredentialBlobSize;
+            public IntPtr CredentialBlob;
+            public uint Persistence;
+            public uint AttributeCount;
+            public IntPtr Attributes;
+            public IntPtr TargetAlias;
+            public IntPtr UserName;
+        }
+
+        [DllImport("Advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CredRead(string targetName, uint type, uint flags, out IntPtr credential);
+
+        [DllImport("Advapi32.dll", EntryPoint = "CredFree")]
+        private static extern void CredFree(IntPtr credential);
+
+        public static WindowsGenericCredential ReadGeneric(string targetName) {
+            IntPtr buffer = IntPtr.Zero;
+            if (!CredRead(targetName, 1, 0, out buffer)) {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 1168) return null;
+                throw new Win32Exception(error);
+            }
+
+            try {
+                NativeCredential credential = (NativeCredential)Marshal.PtrToStructure(buffer, typeof(NativeCredential));
+                if (credential.CredentialBlobSize > 65536 || (credential.CredentialBlobSize % 2) != 0) {
+                    throw new InvalidOperationException("The stored credential has an unsupported size.");
+                }
+
+                string secret = credential.CredentialBlobSize == 0
+                    ? String.Empty
+                    : Marshal.PtrToStringUni(credential.CredentialBlob, (int)(credential.CredentialBlobSize / 2));
+                return new WindowsGenericCredential {
+                    Target = credential.TargetName == IntPtr.Zero ? null : Marshal.PtrToStringUni(credential.TargetName),
+                    UserName = credential.UserName == IntPtr.Zero ? null : Marshal.PtrToStringUni(credential.UserName),
+                    Secret = secret == null ? null : secret.TrimEnd('\0'),
+                    Persistence = credential.Persistence
+                };
+            }
+            finally {
+                if (buffer != IntPtr.Zero) {
+                    try {
+                        NativeCredential credential = (NativeCredential)Marshal.PtrToStructure(buffer, typeof(NativeCredential));
+                        if (credential.CredentialBlob != IntPtr.Zero && credential.CredentialBlobSize > 0 && credential.CredentialBlobSize <= 65536) {
+                            Marshal.Copy(new byte[(int)credential.CredentialBlobSize], 0, credential.CredentialBlob, (int)credential.CredentialBlobSize);
+                        }
+                    }
+                    catch { }
+                    CredFree(buffer);
+                }
+            }
+        }
+    }
+}
+"@
+    }
+
+    try {
+        return [Autoresearch.Security.WindowsCredentialManager]::ReadGeneric($Target)
+    } catch {
+        throw 'Windows Credential Manager could not read the current user credential. Sign in to the task account and verify its Windows Credentials entry.'
+    }
+}
+
+function Get-ScheduledCredentialSetupGuidance {
+    param(
+        [Parameter(Mandatory)][ValidateSet('openai', 'anthropic', 'azure')][string]$ProviderName,
+        [Parameter(Mandatory)][string]$PrincipalSid
+    )
+
+    $target = Get-ScheduledCredentialTarget -ProviderName $ProviderName
+    return @"
+Scheduled $ProviderName runs require a persistent Windows Credential Manager entry for the task account. The GUI key is memory-only and cannot be used by a later scheduled run.
+1. Open Control Panel > Credential Manager > Windows Credentials > Add a generic credential.
+2. Set Internet or network address to: $target
+3. Set User name to this Windows SID: $PrincipalSid (run 'whoami /user' to confirm).
+4. Enter the provider key in the Password field and save it with persistent local-machine or enterprise scope.
+5. Select Interactive or IdleOnly for the scheduled task, then retry registration.
+Do not put the key in task arguments, defaults, or scripts.
+"@.Trim()
+}
+
+function Get-ScheduledProviderCredential {
+    param(
+        [Parameter(Mandatory)][ValidateSet('ollama', 'openai', 'anthropic', 'azure')][string]$ProviderName,
+        [Parameter(Mandatory)][ValidateSet('Interactive', 'IdleOnly', 'Unattended')][string]$SchedulerPolicy
+    )
+
+    if ($ProviderName -eq 'ollama') { return $null }
+    if ($SchedulerPolicy -eq 'Unattended') {
+        throw 'Cloud-provider tasks cannot use the Unattended S4U policy because S4U has no network access to the provider. Select Interactive or IdleOnly and retry.'
+    }
+
+    $principalSid = Get-CurrentWindowsUserSid
+    $target = Get-ScheduledCredentialTarget -ProviderName $ProviderName
+    try {
+        $storedCredential = Read-WindowsGenericCredential -Target $target
+    } catch {
+        $guidance = Get-ScheduledCredentialSetupGuidance -ProviderName $ProviderName -PrincipalSid $principalSid
+        throw "The scheduled $ProviderName credential could not be read. $guidance"
+    }
+
+    $isValid = $null -ne $storedCredential -and
+        [string]::Equals([string]$storedCredential.Target, $target, [System.StringComparison]::OrdinalIgnoreCase) -and
+        [string]::Equals([string]$storedCredential.UserName, $principalSid, [System.StringComparison]::OrdinalIgnoreCase) -and
+        -not [string]::IsNullOrWhiteSpace([string]$storedCredential.Secret) -and
+        [int]$storedCredential.Persistence -in @(2, 3)
+    if (-not $isValid) {
+        if ($null -ne $storedCredential -and $storedCredential.PSObject.Properties['Secret']) {
+            $storedCredential.Secret = $null
+        }
+        $guidance = Get-ScheduledCredentialSetupGuidance -ProviderName $ProviderName -PrincipalSid $principalSid
+        throw "No matching persistent $ProviderName credential is available for Windows SID '$principalSid'. $guidance"
+    }
+
+    $secret = [string]$storedCredential.Secret
+    $securePassword = $null
+    try {
+        $securePassword = [System.Security.SecureString]::new()
+        foreach ($character in $secret.ToCharArray()) {
+            $securePassword.AppendChar($character)
+        }
+        $securePassword.MakeReadOnly()
+    } catch {
+        if ($null -ne $securePassword) { $securePassword.Dispose() }
+        throw 'The scheduled credential could not be held in protected memory.'
+    } finally {
+        $secret = $null
+        $storedCredential.Secret = $null
+    }
+    return [pscustomobject]@{
+        Target = $target
+        PrincipalSid = $principalSid
+        Persistence = [int]$storedCredential.Persistence
+        Credential = [System.Management.Automation.PSCredential]::new($principalSid, $securePassword)
+    }
+}
+
+function Assert-ScheduledProviderCredentialAvailable {
+    param(
+        [Parameter(Mandatory)][ValidateSet('ollama', 'openai', 'anthropic', 'azure')][string]$ProviderName,
+        [Parameter(Mandatory)][ValidateSet('Interactive', 'IdleOnly', 'Unattended')][string]$SchedulerPolicy
+    )
+
+    $credential = $null
+    try {
+        $credential = Get-ScheduledProviderCredential -ProviderName $ProviderName -SchedulerPolicy $SchedulerPolicy
+    } finally {
+        if ($null -ne $credential -and $null -ne $credential.Credential) {
+            $credential.Credential.Password.Dispose()
+            $credential.Credential = $null
+        }
+    }
+}
+
 function Clear-ProviderApiKeyEnvironment {
     $apiKeyNames = @('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'AZURE_OPENAI_API_KEY')
     foreach ($name in $apiKeyNames) {
@@ -1854,6 +3047,7 @@ function Set-WorkloadEnvironment {
         }
     }
     $script:ProviderApiKeyForAi = $configuredApiKey
+    $script:ApiKey = $null
     Clear-ProviderApiKeyEnvironment
 
     [Environment]::SetEnvironmentVariable('OLLAMA_HOST', $OllamaHost, 'Process')
@@ -1865,6 +3059,162 @@ function Set-WorkloadEnvironment {
         if ($AzureEndpoint) { [Environment]::SetEnvironmentVariable('AZURE_OPENAI_ENDPOINT', $AzureEndpoint, 'Process') }
         if ($AzureDeployment) { [Environment]::SetEnvironmentVariable('AZURE_OPENAI_DEPLOYMENT', $AzureDeployment, 'Process') }
     }
+}
+
+function Get-RunModelIdentityMetadata {
+    param(
+        [Parameter(Mandatory)][ValidateSet('ollama', 'openai', 'anthropic', 'azure')][string]$ProviderName,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ModelTag,
+        [string]$OllamaHost
+    )
+
+    $identity = [ordered]@{
+        schemaVersion = 1
+        status        = 'not-exposed'
+        source        = 'launcher-no-immutable-id-source'
+        id            = $null
+        reason        = 'provider-identity-not-exposed'
+    }
+    if (-not [string]::Equals($ProviderName, 'ollama', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return [pscustomobject]$identity
+    }
+
+    $identity.status = 'unavailable'
+    $identity.source = 'ollama-api-tags'
+    $identity.reason = 'lookup-failed'
+
+    $baseUri = $null
+    if (-not [System.Uri]::TryCreate([string]$OllamaHost, [System.UriKind]::Absolute, [ref]$baseUri) -or
+        $baseUri.Scheme -notin @('http', 'https') -or
+        [string]::IsNullOrWhiteSpace($baseUri.Host)) {
+        $identity.reason = 'invalid-endpoint'
+        return [pscustomobject]$identity
+    }
+
+    if (-not [string]::IsNullOrEmpty($baseUri.UserInfo) -or
+        -not [string]::IsNullOrEmpty($baseUri.Query) -or
+        -not [string]::IsNullOrEmpty($baseUri.Fragment)) {
+        $identity.reason = 'credentialed-endpoint-not-queried'
+        return [pscustomobject]$identity
+    }
+    if ($baseUri.AbsolutePath -notin @('', '/')) {
+        $identity.reason = 'custom-base-path-not-queried'
+        return [pscustomobject]$identity
+    }
+
+    $apiUri = [System.Uri]::new($baseUri.GetLeftPart([System.UriPartial]::Authority).TrimEnd('/') + '/api/tags')
+    try {
+        $response = Invoke-RestMethod -Uri $apiUri -Method Get -TimeoutSec 5 -ErrorAction Stop
+        if ($null -eq $response) {
+            $identity.reason = 'metadata-shape-invalid'
+            return [pscustomobject]$identity
+        }
+
+        $modelsProperty = $response.PSObject.Properties['models']
+        if ($null -eq $modelsProperty) {
+            $identity.reason = 'metadata-shape-invalid'
+            return [pscustomobject]$identity
+        }
+
+        $matchingModels = @(
+            foreach ($entry in @($modelsProperty.Value)) {
+                if ($null -eq $entry) { continue }
+                $entryMatches = $false
+                foreach ($fieldName in @('name', 'model')) {
+                    $candidateProperty = $entry.PSObject.Properties[$fieldName]
+                    if ($null -ne $candidateProperty -and
+                        [string]::Equals([string]$candidateProperty.Value, $ModelTag, [System.StringComparison]::Ordinal)) {
+                        $entryMatches = $true
+                        break
+                    }
+                }
+                if ($entryMatches) { $entry }
+            }
+        )
+        if ($matchingModels.Count -eq 0) {
+            $identity.reason = 'selected-model-not-listed'
+            return [pscustomobject]$identity
+        }
+        if ($matchingModels.Count -gt 1) {
+            $identity.reason = 'ambiguous-model-entry'
+            return [pscustomobject]$identity
+        }
+
+        $digestProperty = $matchingModels[0].PSObject.Properties['digest']
+        $digest = if ($null -ne $digestProperty) { [string]$digestProperty.Value } else { '' }
+        if ($digest -notmatch '\A[0-9a-fA-F]{64}\z') {
+            $identity.reason = 'digest-not-provided'
+            return [pscustomobject]$identity
+        }
+
+        $identity.status = 'resolved'
+        $identity.id = $digest.ToLowerInvariant()
+        $identity.reason = $null
+    } catch {
+        # Provider errors can contain endpoint details. Keep only a fixed reason code.
+        $identity.status = 'unavailable'
+        $identity.id = $null
+        $identity.reason = 'lookup-failed'
+    }
+
+    return [pscustomobject]$identity
+}
+
+function Get-RunLogOllamaEndpoint {
+    param([string]$OllamaHost)
+
+    $uri = $null
+    if (-not [System.Uri]::TryCreate([string]$OllamaHost, [System.UriKind]::Absolute, [ref]$uri) -or
+        $uri.Scheme -notin @('http', 'https') -or
+        [string]::IsNullOrWhiteSpace($uri.Host)) {
+        return 'invalid-endpoint'
+    }
+
+    $hostName = $uri.DnsSafeHost
+    if ($uri.HostNameType -eq [System.UriHostNameType]::IPv6 -and -not $hostName.StartsWith('[')) {
+        $hostName = "[$hostName]"
+    }
+    $portSuffix = if ($uri.IsDefaultPort) { '' } else { ':' + $uri.Port }
+    return '{0}://{1}{2}' -f $uri.Scheme, $hostName, $portSuffix
+}
+
+function Write-RunStartMetadata {
+    param(
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Message,
+        [Parameter(Mandatory)][hashtable]$Extra
+    )
+
+    $identity = Get-RunModelIdentityMetadata -ProviderName $Provider -ModelTag $Model -OllamaHost $OllamaHost
+    $safeExtra = @{}
+    $allowedFields = @(
+        'repoRoot', 'ollamaHost', 'schedulerPolicy', 'policySummary', 'runLog', 'resultsTsv',
+        'maxLoopMinutes', 'maxConsecutiveIterationFailures', 'retryBackoffBaseMilliseconds',
+        'retryBackoffMaximumMilliseconds', 'perRunTimeoutMinutes', 'noAiEdit', 'experimentBranch', 'deadline'
+    )
+    foreach ($field in $allowedFields) {
+        if (-not $Extra.ContainsKey($field)) { continue }
+        $safeExtra[$field] = if ($field -eq 'ollamaHost') {
+            Get-RunLogOllamaEndpoint -OllamaHost ([string]$Extra[$field])
+        } else {
+            $Extra[$field]
+        }
+    }
+    $safeExtra.provider = $Provider
+    $safeExtra.model = $Model
+    $safeExtra.modelIdentity = $identity
+
+    Write-Json -Level info -Message $Message -Extra $safeExtra
+    if ($identity.status -eq 'unavailable') {
+        Write-Json -Level warn `
+            -Message 'Ollama model identity was unavailable. Check the configured Ollama service and selected model; the run will continue with the selected tag.' `
+            -Extra @{
+                provider             = $Provider
+                model                = $Model
+                modelIdentityStatus  = $identity.status
+                modelIdentityReason  = $identity.reason
+            }
+    }
+
 }
 
 function Invoke-CheckpointRetention {
@@ -1907,13 +3257,12 @@ function Invoke-Workload {
     $Script:RunLogPath = Join-Path $LogDir "autoresearch-run-$stamp.jsonl"
     New-Item -ItemType File -Path $Script:RunLogPath -Force | Out-Null
 
-    Write-Json -Level info -Message 'Starting workload' -Extra @{
-        repoRoot   = $RepoRoot
-        model      = $Model
-        ollamaHost = $OllamaHost
+    $null = Write-RunStartMetadata -Message 'Starting workload' -Extra @{
+        repoRoot        = $RepoRoot
+        ollamaHost      = $OllamaHost
         schedulerPolicy = $SchedulerPolicy
-        policySummary = (Get-SchedulerPolicyInfo -Policy $SchedulerPolicy).Summary
-        runLog     = $Script:RunLogPath
+        policySummary   = (Get-SchedulerPolicyInfo -Policy $SchedulerPolicy).Summary
+        runLog          = $Script:RunLogPath
     }
 
     # Verify ai-powered is callable (mediator binding) before launching uv.
@@ -2139,6 +3488,269 @@ function New-AutoresearchExperimentBranch {
     }
 }
 
+function New-AiPoweredEditPromptData {
+    param(
+        [Parameter(Mandatory)][string]$RepoRootPath,
+        [int]$ResultsTailRows = 20,
+        [string]$ResultsPath
+    )
+
+    $programPath = Join-Path $RepoRootPath 'program.md'
+    $trainPath = Join-Path $RepoRootPath 'train.py'
+    if ([string]::IsNullOrWhiteSpace($ResultsPath)) {
+        $ResultsPath = Join-Path $RepoRootPath 'results.tsv'
+    }
+
+    $program = Get-Content -LiteralPath $programPath -Raw -Encoding UTF8
+    $train = Get-Content -LiteralPath $trainPath -Raw -Encoding UTF8
+    $resultsExists = Test-Path -LiteralPath $ResultsPath -PathType Leaf
+    $results = if ($resultsExists) {
+        ((Get-Content -LiteralPath $ResultsPath -Encoding UTF8) | Select-Object -Last $ResultsTailRows) -join "`n"
+    } else {
+        ''
+    }
+
+    $system = 'You are an autonomous ML research agent. Reply with exactly one short one-line description starting with DESCRIPTION:, then one fenced python code block containing the complete new contents of train.py. No other text.'
+    $openingFence = ([string]::new([char]96, 3) + 'python')
+    $fence = [string]::new([char]96, 3)
+    $prompt = @"
+PROGRAM:
+$program
+
+RECENT RESULTS (tail of results.tsv):
+$results
+
+CURRENT train.py:
+$openingFence
+$train
+$fence
+
+Propose ONE small experimental change to train.py and return the complete new file.
+"@
+
+    return [pscustomobject]@{
+        PromptText = $prompt
+        SystemPrompt = $system
+        SourceFiles = @('program.md', 'train.py')
+        ResultsFile = [System.IO.Path]::GetFileName($ResultsPath)
+        ResultsTailRows = $ResultsTailRows
+        ResultsFileExists = [bool]$resultsExists
+        ResultsExcerpt = [string]$results
+    }
+}
+
+function Get-AiPromptProviderScope {
+    param(
+        [Parameter(Mandatory)][ValidateSet('ollama', 'openai', 'anthropic', 'azure')][string]$ProviderName,
+        [string]$OllamaHost
+    )
+
+    switch ($ProviderName.ToLowerInvariant()) {
+        'openai' {
+            return [pscustomobject]@{
+                ProviderName = 'OpenAI'
+                RequiresApproval = $true
+                IsLocal = $false
+                ScopeText = 'This request will send prompt content to OpenAI through ai-powered. This preview makes no claim about provider data retention.'
+            }
+        }
+        'anthropic' {
+            return [pscustomobject]@{
+                ProviderName = 'Anthropic'
+                RequiresApproval = $true
+                IsLocal = $false
+                ScopeText = 'This request will send prompt content to Anthropic through ai-powered. This preview makes no claim about provider data retention.'
+            }
+        }
+        'azure' {
+            return [pscustomobject]@{
+                ProviderName = 'Azure OpenAI'
+                RequiresApproval = $true
+                IsLocal = $false
+                ScopeText = 'This request will send prompt content to Azure OpenAI through ai-powered. This preview makes no claim about provider data retention.'
+            }
+        }
+        'ollama' {
+            $uri = $null
+            $isHttpEndpoint = [System.Uri]::TryCreate([string]$OllamaHost, [System.UriKind]::Absolute, [ref]$uri) -and
+                $uri.Scheme -in @('http', 'https') -and -not [string]::IsNullOrWhiteSpace($uri.Host)
+            if ($isHttpEndpoint -and $uri.IsLoopback) {
+                return [pscustomobject]@{
+                    ProviderName = 'Ollama'
+                    RequiresApproval = $false
+                    IsLocal = $true
+                    ScopeText = 'Ollama is configured at a loopback endpoint on this device. The prompt goes to the local Ollama service. This statement makes no claim about how that service handles or retains data.'
+                }
+            }
+
+            $endpointDescription = 'an endpoint that could not be verified as loopback'
+            if ($isHttpEndpoint) {
+                $portSuffix = if ($uri.IsDefaultPort) { '' } else { ':' + $uri.Port }
+                $endpointDescription = '{0}://{1}{2}' -f $uri.Scheme, $uri.Host, $portSuffix
+            }
+            return [pscustomobject]@{
+                ProviderName = 'Ollama'
+                RequiresApproval = $true
+                IsLocal = $false
+                ScopeText = "Ollama is configured at $endpointDescription, which is not verified as local to this device. Prompt content may be sent over a network. This preview makes no claim about data retention."
+            }
+        }
+    }
+}
+
+function New-AiPromptDisclosure {
+    param(
+        [Parameter(Mandatory)][psobject]$PromptData,
+        [Parameter(Mandatory)][ValidateSet('ollama', 'openai', 'anthropic', 'azure')][string]$ProviderName,
+        [string]$OllamaHost
+    )
+
+    $scope = Get-AiPromptProviderScope -ProviderName $ProviderName -OllamaHost $OllamaHost
+    return [pscustomobject]@{
+        ProviderName = $scope.ProviderName
+        RequiresApproval = [bool]$scope.RequiresApproval
+        IsLocal = [bool]$scope.IsLocal
+        ScopeText = [string]$scope.ScopeText
+        SourceFiles = @($PromptData.SourceFiles)
+        ResultsFile = [string]$PromptData.ResultsFile
+        ResultsTailRows = [int]$PromptData.ResultsTailRows
+        ResultsFileExists = [bool]$PromptData.ResultsFileExists
+        ResultsExcerpt = [string]$PromptData.ResultsExcerpt
+    }
+}
+
+function Show-AiPromptDisclosureWindow {
+    param([Parameter(Mandatory)][psobject]$Disclosure)
+
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
+    [xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Review provider request" Width="760" Height="680" MinWidth="560" MinHeight="480"
+        WindowStartupLocation="CenterScreen" ResizeMode="CanResize" UseLayoutRounding="True"
+        KeyboardNavigation.TabNavigation="Cycle"
+        AutomationProperties.Name="Review provider request before sending">
+  <Grid Margin="12">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+      <StackPanel>
+        <TextBlock Text="Review the data included in this provider request. The request will not be sent unless you choose Send."
+                   TextWrapping="Wrap" Margin="0,0,0,8"/>
+        <TextBlock x:Name="TxtScope" AutomationProperties.Name="Provider and destination" TextWrapping="Wrap" Margin="0,0,0,10"/>
+        <TextBlock x:Name="LblFiles" Text="Files included in the prompt" AutomationProperties.Name="Files included in the prompt" FontWeight="Bold" Margin="0,0,0,3"/>
+        <TextBox x:Name="TxtFiles" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+                 VerticalScrollBarVisibility="Auto" Height="66" Margin="0,0,0,10"
+                 AutomationProperties.LabeledBy="{Binding ElementName=LblFiles}"
+                 AutomationProperties.HelpText="Names of source files and the results excerpt included in the prompt."/>
+        <TextBlock x:Name="LblResults" Text="Recent results excerpt" AutomationProperties.Name="Recent results excerpt" FontWeight="Bold" Margin="0,0,0,3"/>
+        <TextBox x:Name="TxtResults" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Height="270"
+                 AutomationProperties.LabeledBy="{Binding ElementName=LblResults}"
+                 AutomationProperties.HelpText="Read-only excerpt from the recent results rows included in this prompt. Use the scroll bars to review it."/>
+        <TextBlock Text="Provider credentials are not included in this preview. This disclosure makes no claim about provider data retention."
+                   TextWrapping="Wrap" Margin="0,10,0,0"/>
+      </StackPanel>
+    </ScrollViewer>
+    <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+      <Button x:Name="BtnCancel" Content="Cancel" IsCancel="True" TabIndex="1" MinWidth="100" Margin="0,0,8,0"
+              AutomationProperties.Name="Cancel provider request" AutomationProperties.HelpText="Stop before sending any prompt data."/>
+      <Button x:Name="BtnApprove" Content="Send" TabIndex="2" MinWidth="100"
+              AutomationProperties.Name="Send reviewed provider request" AutomationProperties.HelpText="Approve this provider request and send the previewed prompt context."/>
+    </StackPanel>
+  </Grid>
+</Window>
+'@
+
+    $reader = New-Object System.Xml.XmlNodeReader $xaml
+    $window = [System.Windows.Markup.XamlReader]::Load($reader)
+    $window.Title = "Review data sent to $($Disclosure.ProviderName)"
+    $window.FindName('TxtScope').Text = [string]$Disclosure.ScopeText
+    $fileNames = @($Disclosure.SourceFiles)
+    if ($Disclosure.ResultsFileExists) {
+        $fileNames += ('{0} (most recent {1} rows)' -f $Disclosure.ResultsFile, $Disclosure.ResultsTailRows)
+    } else {
+        $fileNames += ('{0} (no result rows available)' -f $Disclosure.ResultsFile)
+    }
+    $window.FindName('TxtFiles').Text = $fileNames -join "`n"
+    $resultsText = if ([string]::IsNullOrEmpty([string]$Disclosure.ResultsExcerpt)) {
+        '(No result rows are included.)'
+    } else {
+        [string]$Disclosure.ResultsExcerpt
+    }
+    $window.FindName('LblResults').Text = 'Recent results excerpt from ' + [string]$Disclosure.ResultsFile
+    $resultsBox = $window.FindName('TxtResults')
+    $resultsBox.Text = $resultsText
+    $approveButton = $window.FindName('BtnApprove')
+    $approveButton.Add_Click({ $window.DialogResult = $true })
+    $window.Add_ContentRendered({ [void]$resultsBox.Focus() })
+
+    return ($window.ShowDialog() -eq $true)
+}
+
+function Show-AiPromptDisclosureConsole {
+    param([Parameter(Mandatory)][psobject]$Disclosure)
+
+    if ([Console]::IsInputRedirected) {
+        throw 'Interactive input is unavailable.'
+    }
+
+    Write-Host "Review provider request: $($Disclosure.ProviderName)"
+    Write-Host ([string]$Disclosure.ScopeText)
+    Write-Host 'Files included in the prompt:'
+    foreach ($sourceFile in @($Disclosure.SourceFiles)) {
+        Write-Host ("  {0}" -f [string]$sourceFile)
+    }
+    if ($Disclosure.ResultsFileExists) {
+        Write-Host ("  {0} (most recent {1} rows)" -f $Disclosure.ResultsFile, $Disclosure.ResultsTailRows)
+    } else {
+        Write-Host ("  {0} (no result rows available)" -f $Disclosure.ResultsFile)
+    }
+    Write-Host ("Recent results excerpt from {0}:" -f $Disclosure.ResultsFile)
+    if ([string]::IsNullOrEmpty([string]$Disclosure.ResultsExcerpt)) {
+        Write-Host '(No result rows are included.)'
+    } else {
+        Write-Host ([string]$Disclosure.ResultsExcerpt)
+    }
+    Write-Host 'Provider credentials are not included in this preview.'
+    Write-Host 'This disclosure makes no claim about provider data retention.'
+
+    $approval = Read-Host 'Type SEND to approve this request, or press Enter to cancel'
+    return ($approval -ceq 'SEND')
+}
+
+function Show-AiPromptDisclosure {
+    param([Parameter(Mandatory)][psobject]$Disclosure)
+
+    if ($NoGui) {
+        return Show-AiPromptDisclosureConsole -Disclosure $Disclosure
+    }
+    return Show-AiPromptDisclosureWindow -Disclosure $Disclosure
+}
+
+function Confirm-AiPromptDisclosure {
+    param([Parameter(Mandatory)][psobject]$Disclosure)
+
+    if (-not $Disclosure.RequiresApproval) {
+        if ($NoGui -and -not [Console]::IsOutputRedirected) {
+            Write-Host ([string]$Disclosure.ScopeText)
+        }
+        return $true
+    }
+
+    try {
+        return [bool](Show-AiPromptDisclosure -Disclosure $Disclosure)
+    } catch {
+        $safeMessage = 'Could not show the provider data preview. No provider request was sent; retry from an interactive GUI or console.'
+        try { Write-Json -Level error -Message $safeMessage } catch { Write-Warning $safeMessage }
+        $failure = [System.InvalidOperationException]::new($safeMessage)
+        $failure.Data['AutoresearchAiPromptDisclosureFailure'] = $true
+        throw $failure
+    }
+}
+
 function Invoke-AiPoweredEdit {
     param(
         [Parameter(Mandatory)][string]$RepoRootPath,
@@ -2152,26 +3764,36 @@ function Invoke-AiPoweredEdit {
     }
     if (-not (Test-Path -LiteralPath $programPath)) { Write-Json -Level warn -Message 'program.md missing; skipping AI edit'; return $null }
     if (-not (Test-Path -LiteralPath $trainPath))   { Write-Json -Level warn -Message 'train.py missing; skipping AI edit';   return $null }
-    $program  = Get-Content -LiteralPath $programPath -Raw -Encoding UTF8
-    $train    = Get-Content -LiteralPath $trainPath   -Raw -Encoding UTF8
-    $results  = if (Test-Path -LiteralPath $resultsPath) {
-        ((Get-Content -LiteralPath $resultsPath -Encoding UTF8) | Select-Object -Last $ResultsTailRows) -join "`n"
-    } else { '' }
-    $system = 'You are an autonomous ML research agent. Reply with exactly one short one-line description starting with DESCRIPTION:, then one fenced python code block containing the complete new contents of train.py. No other text.'
-    $prompt = @"
-PROGRAM:
-$program
+    $promptData = $null
+    try {
+        $promptData = New-AiPoweredEditPromptData -RepoRootPath $RepoRootPath `
+            -ResultsTailRows $ResultsTailRows -ResultsPath $ResultsPath
+    } catch {
+        $safeMessage = 'Could not prepare the provider data preview. Verify that program.md, train.py, and the results file are readable; no provider request was sent.'
+        try { Write-Json -Level error -Message $safeMessage } catch { Write-Warning $safeMessage }
+        $failure = [System.InvalidOperationException]::new($safeMessage)
+        $failure.Data['AutoresearchAiPromptDisclosureFailure'] = $true
+        throw $failure
+    }
 
-RECENT RESULTS (tail of results.tsv):
-$results
-
-CURRENT train.py:
-``````python
-$train
-``````
-
-Propose ONE small experimental change to train.py and return the complete new file.
-"@
+    $prompt = $promptData.PromptText
+    $system = $promptData.SystemPrompt
+    try {
+        $disclosure = New-AiPromptDisclosure -PromptData $promptData `
+            -ProviderName $Provider -OllamaHost $OllamaHost
+        if (-not (Confirm-AiPromptDisclosure -Disclosure $disclosure)) {
+            $cancelMessage = 'Provider data preview declined; no provider request was sent.'
+            try { Write-Json -Level info -Message $cancelMessage } catch { }
+            return @{ DisclosureCancelled = $true }
+        }
+    } catch {
+        if ($_.Exception.Data.Contains('AutoresearchAiPromptDisclosureFailure')) { throw }
+        $safeMessage = 'Could not show the provider data preview. No provider request was sent; retry from an interactive GUI or console.'
+        try { Write-Json -Level error -Message $safeMessage } catch { Write-Warning $safeMessage }
+        $failure = [System.InvalidOperationException]::new($safeMessage)
+        $failure.Data['AutoresearchAiPromptDisclosureFailure'] = $true
+        throw $failure
+    }
     $tmpPrompt = $null
     $tmpSystemPrompt = $null
     $tmpCliOutput = $null
@@ -2285,10 +3907,854 @@ function Confirm-AutoresearchGeneratedCode {
     param([Parameter(Mandatory)][string]$TrainPath)
 
     Assert-AutoresearchGeneratedCodeReviewAvailable
-    Write-Warning 'This model-generated code runs as your account and can access your files and network.'
+    Write-Warning 'Approved model-generated code runs in a Windows AppContainer with no network capability and access limited to its iteration worktree and declared training runtime/cache paths.'
     Write-Host "Review the complete model-generated training file before execution: $TrainPath"
     $approval = Read-Host 'After reviewing it, type RUN REVIEWED TRAIN.PY to execute this code'
     return ($approval -ceq 'RUN REVIEWED TRAIN.PY')
+}
+
+function Initialize-AutoresearchAppContainerNative {
+    if ('Autoresearch.AppContainerNative' -as [type]) { return }
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Autoresearch {
+    public sealed class AppContainerProcessStartResult {
+        public int ProcessId;
+        public IntPtr JobHandle;
+    }
+
+    public static class AppContainerNative {
+        private const uint GenericRead = 0x80000000;
+        private const uint GenericWrite = 0x40000000;
+        private const uint ShareRead = 0x00000001;
+        private const uint ShareWrite = 0x00000002;
+        private const uint ShareDelete = 0x00000004;
+        private const uint OpenExisting = 3;
+        private const uint CreateNew = 1;
+        private const uint FileAttributeNormal = 0x00000080;
+        private const uint StartfUseStdHandles = 0x00000100;
+        private const uint ExtendedStartupInfoPresent = 0x00080000;
+        private const uint CreateUnicodeEnvironment = 0x00000400;
+        private const uint CreateNoWindow = 0x08000000;
+        private const uint JobObjectExtendedLimitInformationClass = 9;
+        private const uint JobObjectBasicProcessIdList = 3;
+        private const uint JobObjectLimitKillOnJobClose = 0x00002000;
+        private const uint WaitObject0 = 0;
+        private const uint WaitTimeout = 258;
+        private const uint ProcessSynchronize = 0x00100000;
+        private const uint ProcessQueryLimitedInformation = 0x00001000;
+        private const int ProcThreadAttributeHandleList = 0x00020002;
+        private const int ProcThreadAttributeSecurityCapabilities = 0x00020009;
+        private const int ProcThreadAttributeJobList = 0x0002000D;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct StartupInfo {
+            public int cb;
+            public IntPtr lpReserved;
+            public IntPtr lpDesktop;
+            public IntPtr lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public uint dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfoEx {
+            public StartupInfo StartupInfo;
+            public IntPtr lpAttributeList;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SecurityAttributes {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            [MarshalAs(UnmanagedType.Bool)] public bool bInheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SecurityCapabilities {
+            public IntPtr AppContainerSid;
+            public IntPtr Capabilities;
+            public uint CapabilityCount;
+            public uint Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInformation {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public uint dwProcessId;
+            public uint dwThreadId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JobObjectBasicLimitInformation {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoCounters {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JobObjectExtendedLimitInformation {
+            public JobObjectBasicLimitInformation BasicLimitInformation;
+            public IoCounters IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+        private static extern int CreateAppContainerProfile(string pszAppContainerName, string pszDisplayName,
+            string pszDescription, IntPtr pCapabilities, uint dwCapabilityCount, out IntPtr ppAppContainerSid);
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+        private static extern int DeleteAppContainerProfile(string pszAppContainerName);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr stringSid);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertStringSidToSidW(string stringSid, out IntPtr sid);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern IntPtr FreeSid(IntPtr sid);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool InitializeProcThreadAttributeList(IntPtr attributeList, int attributeCount,
+            int flags, ref IntPtr size);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool UpdateProcThreadAttribute(IntPtr attributeList, uint flags, IntPtr attribute,
+            IntPtr value, IntPtr size, IntPtr previousValue, IntPtr returnSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern void DeleteProcThreadAttributeList(IntPtr attributeList);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateProcessW")]
+        private static extern bool CreateProcess(string applicationName, StringBuilder commandLine,
+            IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint creationFlags,
+            IntPtr environment, string currentDirectory, ref StartupInfoEx startupInfo,
+            out ProcessInformation processInformation);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateFileW")]
+        private static extern IntPtr CreateFile(string fileName, uint desiredAccess, uint shareMode,
+            ref SecurityAttributes securityAttributes, uint creationDisposition, uint flagsAndAttributes,
+            IntPtr templateFile);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObject(IntPtr securityAttributes, string name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(IntPtr job, uint informationClass,
+            IntPtr information, uint informationLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryInformationJobObject(IntPtr job, uint informationClass,
+            IntPtr information, uint informationLength, out uint returnLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool IsProcessInJob(IntPtr process, IntPtr job,
+            [MarshalAs(UnmanagedType.Bool)] out bool result);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr handle);
+
+        private static uint[] GetJobProcessIds(IntPtr job) {
+            int capacity = 16;
+            while (capacity <= 1048576) {
+                int bufferSize = checked(8 + capacity * IntPtr.Size);
+                IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+                try {
+                    Marshal.WriteInt32(buffer, 0, 0);
+                    Marshal.WriteInt32(buffer, 4, 0);
+                    uint returnedLength;
+                    bool queried = QueryInformationJobObject(job, JobObjectBasicProcessIdList,
+                        buffer, (uint)bufferSize, out returnedLength);
+                    int assigned = Marshal.ReadInt32(buffer, 0);
+                    int returned = Marshal.ReadInt32(buffer, 4);
+                    if (!queried) {
+                        int error = Marshal.GetLastWin32Error();
+                        if (error != 122 && error != 234) throw new Win32Exception(error);
+                        capacity = Math.Max(checked(capacity * 2), assigned > capacity ? assigned : 0);
+                        continue;
+                    }
+                    if (assigned < 0 || returned < 0) throw new InvalidOperationException("Windows returned an invalid training job process list.");
+                    if (returned < assigned || returned > capacity) {
+                        capacity = Math.Max(checked(capacity * 2), assigned);
+                        continue;
+                    }
+                    if (!queried) throw new InvalidOperationException("Windows could not return the complete training job process list.");
+                    uint[] processIds = new uint[returned];
+                    for (int i = 0; i < returned; i++) {
+                        ulong processId = IntPtr.Size == 8
+                            ? unchecked((ulong)Marshal.ReadInt64(buffer, 8 + i * IntPtr.Size))
+                            : unchecked((uint)Marshal.ReadInt32(buffer, 8 + i * IntPtr.Size));
+                        if (processId == 0 || processId > UInt32.MaxValue)
+                            throw new InvalidOperationException("Windows returned an invalid training job process identifier.");
+                        processIds[i] = (uint)processId;
+                    }
+                    return processIds;
+                } finally { Marshal.FreeHGlobal(buffer); }
+            }
+            throw new InvalidOperationException("The training job process list exceeded the supported safety limit.");
+        }
+
+        public static bool TerminateAndWaitForJob(IntPtr job, uint exitCode, int timeoutMilliseconds) {
+            uint[] processIds = GetJobProcessIds(job);
+            if (processIds.Length > 0 && !TerminateJobObject(job, exitCode))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            Stopwatch timer = Stopwatch.StartNew();
+            while (timer.ElapsedMilliseconds < timeoutMilliseconds) {
+                processIds = GetJobProcessIds(job);
+                if (processIds.Length == 0) return true;
+                foreach (uint processId in processIds) {
+                    IntPtr process = OpenProcess(ProcessSynchronize | ProcessQueryLimitedInformation, false, processId);
+                    if (process == IntPtr.Zero) {
+                        int error = Marshal.GetLastWin32Error();
+                        if (error == 87) continue;
+                        throw new Win32Exception(error);
+                    }
+                    try {
+                        bool isMember;
+                        if (!IsProcessInJob(process, job, out isMember)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                        if (!isMember) continue;
+                        int remaining = timeoutMilliseconds - (int)timer.ElapsedMilliseconds;
+                        if (remaining <= 0) return false;
+                        uint wait = WaitForSingleObject(process, (uint)Math.Min(100, remaining));
+                        if (wait != WaitObject0 && wait != WaitTimeout)
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                    } finally { CloseHandle(process); }
+                }
+            }
+            return GetJobProcessIds(job).Length == 0;
+        }
+
+        public static string CreateProfile(string profileName) {
+            IntPtr sid = IntPtr.Zero;
+            int hr = CreateAppContainerProfile(profileName, "Autoresearch Training", "Temporary training isolation profile",
+                IntPtr.Zero, 0, out sid);
+            if (hr < 0) throw new InvalidOperationException("Windows could not create the training AppContainer (HRESULT 0x" + hr.ToString("X8") + ").");
+            try {
+                IntPtr text;
+                if (!ConvertSidToStringSidW(sid, out text)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                try { return Marshal.PtrToStringUni(text); }
+                finally { LocalFree(text); }
+            }
+            finally { FreeSid(sid); }
+        }
+
+        public static void DeleteProfile(string profileName) {
+            int hr = DeleteAppContainerProfile(profileName);
+            if (hr < 0) throw new InvalidOperationException("Windows could not remove the temporary training AppContainer (HRESULT 0x" + hr.ToString("X8") + ").");
+        }
+
+        private static string Quote(string value) {
+            StringBuilder result = new StringBuilder();
+            result.Append('"');
+            int slashes = 0;
+            for (int i = 0; i < value.Length; i++) {
+                char ch = value[i];
+                if (ch == '\\') { slashes++; continue; }
+                if (ch == '"') {
+                    result.Append('\\', (slashes * 2) + 1);
+                    result.Append('"');
+                } else {
+                    result.Append('\\', slashes);
+                    result.Append(ch);
+                }
+                slashes = 0;
+            }
+            result.Append('\\', slashes * 2);
+            result.Append('"');
+            return result.ToString();
+        }
+
+        private static IntPtr OpenChildHandle(string path, uint access, uint disposition) {
+            SecurityAttributes attributes = new SecurityAttributes();
+            attributes.nLength = Marshal.SizeOf(typeof(SecurityAttributes));
+            attributes.bInheritHandle = true;
+            IntPtr handle = CreateFile(path, access, ShareRead | ShareWrite | ShareDelete, ref attributes,
+                disposition, FileAttributeNormal, IntPtr.Zero);
+            if (handle == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return handle;
+        }
+
+        public static AppContainerProcessStartResult Start(string appContainerSid, string executable,
+            string[] arguments, string workingDirectory, string[] environmentEntries, string stdoutPath,
+            string stderrPath) {
+            IntPtr appSid = IntPtr.Zero;
+            IntPtr attributeList = IntPtr.Zero;
+            IntPtr securityCapabilities = IntPtr.Zero;
+            IntPtr handleList = IntPtr.Zero;
+            IntPtr jobList = IntPtr.Zero;
+            IntPtr environment = IntPtr.Zero;
+            IntPtr stdinHandle = IntPtr.Zero;
+            IntPtr stdoutHandle = IntPtr.Zero;
+            IntPtr stderrHandle = IntPtr.Zero;
+            IntPtr job = IntPtr.Zero;
+            ProcessInformation processInfo = new ProcessInformation();
+            bool attributesInitialized = false;
+            bool processCreated = false;
+            try {
+                if (!ConvertStringSidToSidW(appContainerSid, out appSid)) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                job = CreateJobObject(IntPtr.Zero, null);
+                if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                JobObjectExtendedLimitInformation limits = new JobObjectExtendedLimitInformation();
+                limits.BasicLimitInformation.LimitFlags = JobObjectLimitKillOnJobClose;
+                IntPtr limitMemory = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(JobObjectExtendedLimitInformation)));
+                try {
+                    Marshal.StructureToPtr(limits, limitMemory, false);
+                    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformationClass, limitMemory,
+                        (uint)Marshal.SizeOf(typeof(JobObjectExtendedLimitInformation))))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                } finally { Marshal.FreeHGlobal(limitMemory); }
+
+                stdinHandle = OpenChildHandle("NUL", GenericRead, OpenExisting);
+                stdoutHandle = OpenChildHandle(stdoutPath, GenericWrite, CreateNew);
+                stderrHandle = OpenChildHandle(stderrPath, GenericWrite, CreateNew);
+
+                IntPtr attributeSize = IntPtr.Zero;
+                InitializeProcThreadAttributeList(IntPtr.Zero, 3, 0, ref attributeSize);
+                int sizeError = Marshal.GetLastWin32Error();
+                if (attributeSize == IntPtr.Zero || sizeError != 122) throw new Win32Exception(sizeError);
+                attributeList = Marshal.AllocHGlobal(attributeSize);
+                if (!InitializeProcThreadAttributeList(attributeList, 3, 0, ref attributeSize))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                attributesInitialized = true;
+
+                SecurityCapabilities capabilities = new SecurityCapabilities();
+                capabilities.AppContainerSid = appSid;
+                capabilities.Capabilities = IntPtr.Zero;
+                capabilities.CapabilityCount = 0;
+                securityCapabilities = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SecurityCapabilities)));
+                Marshal.StructureToPtr(capabilities, securityCapabilities, false);
+                if (!UpdateProcThreadAttribute(attributeList, 0, new IntPtr(ProcThreadAttributeSecurityCapabilities),
+                    securityCapabilities, new IntPtr(Marshal.SizeOf(typeof(SecurityCapabilities))), IntPtr.Zero, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                handleList = Marshal.AllocHGlobal(IntPtr.Size * 3);
+                Marshal.WriteIntPtr(handleList, 0, stdinHandle);
+                Marshal.WriteIntPtr(handleList, IntPtr.Size, stdoutHandle);
+                Marshal.WriteIntPtr(handleList, IntPtr.Size * 2, stderrHandle);
+                if (!UpdateProcThreadAttribute(attributeList, 0, new IntPtr(ProcThreadAttributeHandleList),
+                    handleList, new IntPtr(IntPtr.Size * 3), IntPtr.Zero, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                jobList = Marshal.AllocHGlobal(IntPtr.Size);
+                Marshal.WriteIntPtr(jobList, job);
+                if (!UpdateProcThreadAttribute(attributeList, 0, new IntPtr(ProcThreadAttributeJobList),
+                    jobList, new IntPtr(IntPtr.Size), IntPtr.Zero, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                StartupInfoEx startupInfo = new StartupInfoEx();
+                startupInfo.StartupInfo.cb = Marshal.SizeOf(typeof(StartupInfoEx));
+                startupInfo.StartupInfo.dwFlags = StartfUseStdHandles;
+                startupInfo.StartupInfo.hStdInput = stdinHandle;
+                startupInfo.StartupInfo.hStdOutput = stdoutHandle;
+                startupInfo.StartupInfo.hStdError = stderrHandle;
+                startupInfo.lpAttributeList = attributeList;
+
+                StringBuilder commandLine = new StringBuilder(Quote(executable));
+                if (arguments != null) {
+                    for (int i = 0; i < arguments.Length; i++) {
+                        commandLine.Append(' ');
+                        commandLine.Append(Quote(arguments[i]));
+                    }
+                }
+                StringBuilder environmentBlock = new StringBuilder();
+                if (environmentEntries == null || environmentEntries.Length == 0)
+                    throw new InvalidOperationException("The isolated child environment must be explicitly allowlisted.");
+                for (int i = 0; i < environmentEntries.Length; i++) {
+                    if (environmentEntries[i] == null || environmentEntries[i].IndexOf('\0') >= 0)
+                        throw new InvalidOperationException("The isolated child environment contains an invalid entry.");
+                    environmentBlock.Append(environmentEntries[i]);
+                    environmentBlock.Append('\0');
+                }
+                environmentBlock.Append('\0');
+                environment = Marshal.StringToHGlobalUni(environmentBlock.ToString());
+
+                if (!CreateProcess(executable, commandLine, IntPtr.Zero, IntPtr.Zero, true,
+                    ExtendedStartupInfoPresent | CreateUnicodeEnvironment | CreateNoWindow,
+                    environment, workingDirectory, ref startupInfo, out processInfo))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                processCreated = true;
+
+                AppContainerProcessStartResult result = new AppContainerProcessStartResult();
+                result.ProcessId = checked((int)processInfo.dwProcessId);
+                result.JobHandle = job;
+                job = IntPtr.Zero;
+                return result;
+            }
+            catch {
+                if (processCreated && processInfo.hProcess != IntPtr.Zero) {
+                    try { TerminateAndWaitForJob(job, 1, 15000); } catch { }
+                }
+                throw;
+            }
+            finally {
+                if (attributesInitialized) DeleteProcThreadAttributeList(attributeList);
+                if (processInfo.hThread != IntPtr.Zero) CloseHandle(processInfo.hThread);
+                if (processInfo.hProcess != IntPtr.Zero) CloseHandle(processInfo.hProcess);
+                if (stdinHandle != IntPtr.Zero) CloseHandle(stdinHandle);
+                if (stdoutHandle != IntPtr.Zero) CloseHandle(stdoutHandle);
+                if (stderrHandle != IntPtr.Zero) CloseHandle(stderrHandle);
+                if (job != IntPtr.Zero) { TerminateJobObject(job, 1); CloseHandle(job); }
+                if (appSid != IntPtr.Zero) LocalFree(appSid);
+                if (attributeList != IntPtr.Zero) Marshal.FreeHGlobal(attributeList);
+                if (securityCapabilities != IntPtr.Zero) Marshal.FreeHGlobal(securityCapabilities);
+                if (handleList != IntPtr.Zero) Marshal.FreeHGlobal(handleList);
+                if (jobList != IntPtr.Zero) Marshal.FreeHGlobal(jobList);
+                if (environment != IntPtr.Zero) Marshal.FreeHGlobal(environment);
+            }
+        }
+    }
+}
+'@
+}
+
+function Assert-AutoresearchSandboxPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $resolved = [System.IO.Path]::GetFullPath($Path)
+    if (-not (Test-Path -LiteralPath $resolved -PathType Container)) {
+        throw "Isolation access path is missing or is not a directory: '$resolved'."
+    }
+    $rootItem = Get-Item -LiteralPath $resolved -Force -ErrorAction Stop
+    if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Isolation access path contains a reparse point and cannot be granted safely: '$resolved'."
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $resolved -Force -Recurse -ErrorAction Stop)) {
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Isolation access path contains a reparse point and cannot be granted safely: '$($item.FullName)'."
+        }
+    }
+    return $resolved
+}
+
+function Invoke-AutoresearchAppContainerAcl {
+    param(
+        [Parameter(Mandatory)][ValidateSet('Grant','Remove')][string]$Action,
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Sid,
+        [ValidateSet('M','RX')][string]$Rights = 'RX'
+    )
+
+    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    if (-not (Test-Path -LiteralPath $icacls -PathType Leaf)) {
+        throw 'Windows icacls.exe is unavailable; training isolation cannot be configured.'
+    }
+    $resolved = [System.IO.Path]::GetFullPath($Path)
+    $arguments = @($resolved)
+    if ($Action -eq 'Grant') {
+        $arguments += @('/grant',("*{0}:(OI)(CI){1}" -f $Sid,$Rights))
+    } else {
+        $arguments += @('/remove',("*{0}" -f $Sid))
+    }
+    $arguments += @('/T','/C','/Q')
+    & $icacls @arguments 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Windows could not $($Action.ToLowerInvariant()) the AppContainer access rule on '$resolved' (icacls exit $LASTEXITCODE)."
+    }
+}
+
+function Initialize-AutoresearchIsolationSession {
+    param([Parameter(Mandatory)][string]$RepoRootPath)
+
+    if ($script:AutoresearchIsolationPoisoned) {
+        throw 'Training isolation previously failed to roll back. Restart the launcher after reviewing the retained worktree and Windows ACL state.'
+    }
+    if ($null -ne $script:AutoresearchIsolationSession) {
+        throw 'A training isolation session is already active in this launcher process.'
+    }
+    if (-not (Test-WindowsHost)) {
+        throw 'Windows AppContainer isolation is unavailable on this host; training did not start.'
+    }
+
+    $repoRoot = [System.IO.Path]::GetFullPath($RepoRootPath)
+    $venvPath = Join-Path $repoRoot '.venv'
+    if (-not (Test-Path -LiteralPath (Join-Path $venvPath 'Scripts\python.exe') -PathType Leaf)) {
+        throw "The project Python environment is missing at '$venvPath'; run the trusted preflight and retry."
+    }
+    $pyvenvConfig = Join-Path $venvPath 'pyvenv.cfg'
+    if (-not (Test-Path -LiteralPath $pyvenvConfig -PathType Leaf)) {
+        throw "The project Python environment metadata is missing at '$pyvenvConfig'; run the trusted preflight and retry."
+    }
+    $homeMatch = [regex]::Match([System.IO.File]::ReadAllText($pyvenvConfig), '(?im)^\s*home\s*=\s*(.+?)\s*$')
+    if (-not $homeMatch.Success) {
+        throw 'The project Python environment does not identify its base runtime; training isolation cannot allowlist it.'
+    }
+    $pythonHome = [System.IO.Path]::GetFullPath($homeMatch.Groups[1].Value.Trim())
+    $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if ([string]::IsNullOrWhiteSpace($localAppData)) {
+        throw 'Windows did not provide the current user LocalAppData path; training isolation cannot locate the dedicated data cache.'
+    }
+    if (-not (Test-Path -LiteralPath $localAppData -PathType Container)) {
+        throw 'The current user LocalAppData directory is unavailable; training isolation cannot locate the dedicated data cache.'
+    }
+    $localAppDataItem = Get-Item -LiteralPath $localAppData -Force -ErrorAction Stop
+    if (($localAppDataItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'The current user LocalAppData directory is a reparse point; training isolation refuses to grant access through it.'
+    }
+    $cacheRoot = Join-Path $localAppData 'autoresearch'
+    if (-not (Test-Path -LiteralPath $cacheRoot -PathType Container)) {
+        New-Item -ItemType Directory -Path $cacheRoot -ErrorAction Stop | Out-Null
+    }
+    $cacheRoot = [System.IO.Path]::GetFullPath($cacheRoot)
+    $requiredPaths = @(
+        [pscustomobject]@{ Path = $venvPath; Rights = 'RX' },
+        [pscustomobject]@{ Path = $pythonHome; Rights = 'RX' },
+        [pscustomobject]@{ Path = $cacheRoot; Rights = 'M' }
+    )
+    $uniquePaths = @{}
+    $verifiedPaths = @()
+    foreach ($entry in $requiredPaths) {
+        $resolved = Assert-AutoresearchSandboxPath -Path $entry.Path
+        if (-not $uniquePaths.ContainsKey($resolved.ToUpperInvariant())) {
+            $uniquePaths[$resolved.ToUpperInvariant()] = $true
+            $verifiedPaths += [pscustomobject]@{ Path = $resolved; Rights = $entry.Rights }
+        }
+    }
+
+    Initialize-AutoresearchAppContainerNative
+    $profileName = 'autoresearch-' + [guid]::NewGuid().ToString('N')
+    $sid = $null
+    $grantedPaths = @()
+    try {
+        $sid = [Autoresearch.AppContainerNative]::CreateProfile($profileName)
+        foreach ($entry in $verifiedPaths) {
+            # Record before invoking icacls because it can partially apply a recursive grant.
+            $grantedPaths += $entry.Path
+            Invoke-AutoresearchAppContainerAcl -Action Grant -Path $entry.Path -Sid $sid -Rights $entry.Rights
+        }
+        $session = [pscustomobject]@{
+            ProfileName = $profileName
+            Sid = $sid
+            RepoRoot = $repoRoot
+            VenvPath = $venvPath
+            PythonHome = $pythonHome
+            CacheRoot = $cacheRoot
+            GrantedPaths = $grantedPaths
+            Active = $true
+        }
+        Write-Json -Level info -Message 'Configured autoresearch training AppContainer access' -Extra @{
+            profile = $profileName
+            appContainerSid = $sid
+            grantedPaths = @($grantedPaths)
+        }
+        $script:AutoresearchIsolationSession = $session
+        return $session
+    } catch {
+        $rollbackErrors = @()
+        $rollbackPaths = @($grantedPaths | Select-Object -Unique)
+        [Array]::Reverse($rollbackPaths)
+        foreach ($path in $rollbackPaths) {
+            try { Invoke-AutoresearchAppContainerAcl -Action Remove -Path $path -Sid $sid }
+            catch { $rollbackErrors += $path }
+        }
+        if ($sid) {
+            try { [Autoresearch.AppContainerNative]::DeleteProfile($profileName) }
+            catch { $rollbackErrors += 'temporary AppContainer profile' }
+        }
+        if ($rollbackErrors.Count -gt 0) {
+            $script:AutoresearchIsolationPoisoned = $true
+            throw "Training isolation setup rollback was incomplete for profile '$profileName' (SID '$sid') on $($rollbackErrors -join ', '). No training process was started; review those Windows ACL entries before retrying."
+        }
+        throw "Training isolation setup failed before any training code ran: $($_.Exception.Message)"
+    }
+}
+
+function Remove-AutoresearchIsolationSession {
+    param([Parameter(Mandatory)][psobject]$Session)
+
+    if (-not $Session.Active) { return }
+    $errors = @()
+    $cleanupPaths = @($Session.GrantedPaths | Select-Object -Unique)
+    [Array]::Reverse($cleanupPaths)
+    foreach ($path in $cleanupPaths) {
+        try { Invoke-AutoresearchAppContainerAcl -Action Remove -Path $path -Sid $Session.Sid }
+        catch { $errors += $path }
+    }
+    if ($errors.Count -eq 0) {
+        try { [Autoresearch.AppContainerNative]::DeleteProfile($Session.ProfileName) }
+        catch { $errors += 'temporary AppContainer profile' }
+    }
+    $Session.Active = $false
+    if ($null -ne $script:AutoresearchIsolationSession -and
+        $script:AutoresearchIsolationSession.ProfileName -ceq $Session.ProfileName) {
+        $script:AutoresearchIsolationSession = $null
+    }
+    if ($errors.Count -gt 0) {
+        $script:AutoresearchIsolationPoisoned = $true
+        throw "Training isolation cleanup failed for profile '$($Session.ProfileName)' (SID '$($Session.Sid)') on $($errors -join ', '). No further training will start in this launcher process; review those Windows ACL entries before retrying."
+    }
+}
+
+function Get-AutoresearchTrainingEnvironment {
+    param(
+        [Parameter(Mandatory)][psobject]$Session,
+        [Parameter(Mandatory)][string]$WorktreePath,
+        [Parameter(Mandatory)][string]$SandboxRuntimePath
+    )
+
+    $worktree = [System.IO.Path]::GetFullPath($WorktreePath)
+    $runtime = [System.IO.Path]::GetFullPath($SandboxRuntimePath)
+    $tempPath = Join-Path $runtime 'tmp'
+    $uvCache = Join-Path $runtime 'uv-cache'
+    $pythonUser = Join-Path $runtime 'python-user'
+    foreach ($path in @($tempPath,$uvCache,$pythonUser)) {
+        if (Test-Path -LiteralPath $path) {
+            throw "Training sandbox runtime path already exists; refusing to reuse it: '$path'."
+        }
+        New-Item -ItemType Directory -Path $path -ErrorAction Stop | Out-Null
+    }
+    $pathEntries = @(
+        (Join-Path $runtime 'bin'),
+        (Join-Path $Session.VenvPath 'Scripts'),
+        $Session.PythonHome,
+        (Join-Path $Session.VenvPath 'Lib\site-packages\torch\lib'),
+        (Join-Path $env:SystemRoot 'System32'),
+        $env:SystemRoot
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $environment = [ordered]@{
+        SystemRoot = $env:SystemRoot
+        WINDIR = $env:SystemRoot
+        PATH = ($pathEntries -join ';')
+        USERPROFILE = $worktree
+        LOCALAPPDATA = $Session.CacheRoot
+        TEMP = $tempPath
+        TMP = $tempPath
+        PYTHONNOUSERSITE = '1'
+        PYTHONUSERBASE = $pythonUser
+        PYTHONUTF8 = '1'
+        PYTHONIOENCODING = 'utf-8'
+        UV_PROJECT_ENVIRONMENT = $Session.VenvPath
+        UV_CACHE_DIR = $uvCache
+        UV_NO_SYNC = '1'
+        UV_OFFLINE = '1'
+        AUTORESEARCH_CACHE_DIR = $Session.CacheRoot
+    }
+    return $environment
+}
+
+function Start-AutoresearchAppContainerProcess {
+    param(
+        [Parameter(Mandatory)][psobject]$Session,
+        [Parameter(Mandatory)][string]$ExecutablePath,
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][string]$WorkingDirectory,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Environment,
+        [Parameter(Mandatory)][string]$StdoutPath,
+        [Parameter(Mandatory)][string]$StderrPath
+    )
+
+    Initialize-AutoresearchAppContainerNative
+    $executable = [System.IO.Path]::GetFullPath($ExecutablePath)
+    if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+        throw "The isolated training executable is missing: '$executable'."
+    }
+    $working = [System.IO.Path]::GetFullPath($WorkingDirectory)
+    $envEntries = @(
+        foreach ($name in @($Environment.Keys | Sort-Object)) {
+            $value = [string]$Environment[$name]
+            if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$' -or $value.Contains([char]0)) {
+                throw 'The isolated training environment contains an invalid entry.'
+            }
+            '{0}={1}' -f $name,$value
+        }
+    )
+    if (@($envEntries | Where-Object { $_ -match '^(?i:OPENAI_API_KEY|ANTHROPIC_API_KEY|AZURE_OPENAI_API_KEY|API_KEY|AWS_SECRET_ACCESS_KEY)=' }).Count -gt 0) {
+        throw 'Provider credentials are not allowed in the isolated training environment.'
+    }
+    $nativeResult = [Autoresearch.AppContainerNative]::Start(
+        $Session.Sid, $executable, $Arguments, $working, [string[]]$envEntries, $StdoutPath, $StderrPath
+    )
+    try {
+        $process = [System.Diagnostics.Process]::GetProcessById($nativeResult.ProcessId)
+    } catch {
+        try { [void][Autoresearch.AppContainerNative]::TerminateAndWaitForJob($nativeResult.JobHandle, 1, 15000) } catch { }
+        [void][Autoresearch.AppContainerNative]::CloseHandle($nativeResult.JobHandle)
+        throw 'Windows created the isolated process but the launcher could not monitor it; the job was terminated and the candidate was retained.'
+    }
+    return [pscustomobject]@{ Process = $process; JobHandle = $nativeResult.JobHandle }
+}
+
+function Start-AutoresearchTrainingChild {
+    param(
+        [Parameter(Mandatory)][psobject]$Session,
+        [Parameter(Mandatory)][string]$WorktreePath,
+        [Parameter(Mandatory)][string]$CheckpointRoot,
+        [Parameter(Mandatory)][string]$StdoutPath,
+        [Parameter(Mandatory)][string]$StderrPath
+    )
+
+    if (-not $Session.Active) { throw 'Training isolation session is not active.' }
+    $worktree = Assert-AutoresearchSandboxPath -Path $WorktreePath
+    $sandboxRuntime = Join-Path $worktree '.autoresearch-sandbox'
+    if (Test-Path -LiteralPath $sandboxRuntime) {
+        throw "Training sandbox runtime path already exists; refusing to reuse it: '$sandboxRuntime'."
+    }
+    $granted = $false
+    try {
+        Invoke-AutoresearchAppContainerAcl -Action Grant -Path $worktree -Sid $Session.Sid -Rights M
+        $granted = $true
+        New-Item -ItemType Directory -Path $sandboxRuntime -ErrorAction Stop | Out-Null
+        $uvCommand = Get-Command -Name uv -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        if (-not $uvCommand.Source -or -not (Test-Path -LiteralPath $uvCommand.Source -PathType Leaf)) {
+            throw 'The trusted uv executable could not be resolved for isolated training.'
+        }
+        $runtimeBin = Join-Path $sandboxRuntime 'bin'
+        New-Item -ItemType Directory -Path $runtimeBin -ErrorAction Stop | Out-Null
+        $uvPath = Join-Path $runtimeBin 'uv.exe'
+        Copy-Item -LiteralPath $uvCommand.Source -Destination $uvPath -ErrorAction Stop
+        $environment = Get-AutoresearchTrainingEnvironment -Session $Session `
+            -WorktreePath $worktree -SandboxRuntimePath $sandboxRuntime
+        $checkpointPath = [System.IO.Path]::GetFullPath($CheckpointRoot)
+        if (-not $checkpointPath.StartsWith($worktree.TrimEnd([char[]]@('\','/')) + [System.IO.Path]::DirectorySeparatorChar,
+                [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Training checkpoint output must remain inside the approved iteration worktree.'
+        }
+        if (Test-Path -LiteralPath $checkpointPath) {
+            throw "Training checkpoint staging path already exists; refusing to reuse it: '$checkpointPath'."
+        }
+        New-Item -ItemType Directory -Path $checkpointPath -Force:$false -ErrorAction Stop | Out-Null
+        $arguments = @('run','--offline','--no-sync','train.py','--checkpoint-root',$checkpointPath)
+        $started = Start-AutoresearchAppContainerProcess -Session $Session -ExecutablePath $uvPath `
+            -Arguments $arguments -WorkingDirectory $worktree -Environment $environment `
+            -StdoutPath $StdoutPath -StderrPath $StderrPath
+        return [pscustomobject]@{
+            Process = $started.Process
+            JobHandle = $started.JobHandle
+            Session = $Session
+            WorktreePath = $worktree
+            WorktreeAclGranted = $true
+            Completed = $false
+        }
+    } catch {
+        if ($granted) {
+            try { Invoke-AutoresearchAppContainerAcl -Action Remove -Path $worktree -Sid $Session.Sid }
+            catch {
+                $script:AutoresearchIsolationPoisoned = $true
+                $failure = [System.InvalidOperationException]::new(
+                    "Training isolation setup failed and worktree ACL rollback was incomplete. No training process was started; the candidate was retained. Review the Windows ACL state before retrying.",
+                    $_.Exception
+                )
+                $failure.Data['AutoresearchIsolationCleanupFailure'] = $true
+                throw $failure
+            }
+        }
+        throw "Training isolation could not start the approved candidate. No unrestricted fallback ran. Candidate worktree retained at '$worktree': $($_.Exception.Message)"
+    }
+}
+
+function Complete-AutoresearchTrainingChild {
+    param([Parameter(Mandatory)][psobject]$Child)
+
+    if ($Child.Completed) { return }
+    $cleanupErrors = @()
+    if ($Child.JobHandle -ne [IntPtr]::Zero) {
+        try {
+            if (-not [Autoresearch.AppContainerNative]::TerminateAndWaitForJob($Child.JobHandle, 0, 15000)) {
+                throw 'Windows did not confirm that every process in the training job had exited.'
+            }
+        } catch { $cleanupErrors += 'training process job' }
+        finally {
+            [void][Autoresearch.AppContainerNative]::CloseHandle($Child.JobHandle)
+            $Child.JobHandle = [IntPtr]::Zero
+        }
+    }
+    try {
+        $Child.Process.Refresh()
+        if (-not $Child.Process.HasExited -and -not $Child.Process.WaitForExit(5000)) {
+            throw 'Windows did not confirm that the training process exited.'
+        }
+    } catch { $cleanupErrors += 'training process' }
+    if ($Child.WorktreeAclGranted) {
+        try {
+            Invoke-AutoresearchAppContainerAcl -Action Remove -Path $Child.WorktreePath -Sid $Child.Session.Sid
+            $Child.WorktreeAclGranted = $false
+        } catch { $cleanupErrors += 'iteration worktree access rule' }
+    }
+    $Child.Completed = ($cleanupErrors.Count -eq 0)
+    if ($cleanupErrors.Count -gt 0) {
+        $script:AutoresearchIsolationPoisoned = $true
+        throw "Training isolation cleanup could not confirm $($cleanupErrors -join ', '). The candidate worktree and checkpoint state were retained; no next iteration will start."
+    }
+}
+
+function Move-AutoresearchIterationCheckpoints {
+    param(
+        [Parameter(Mandatory)][string]$WorktreePath,
+        [Parameter(Mandatory)][string]$RepositoryRootPath
+    )
+
+    $stagingRoot = Join-Path $WorktreePath 'artifacts\checkpoints'
+    if (-not (Test-Path -LiteralPath $stagingRoot -PathType Container)) { return 0 }
+    $destinationRoot = Join-Path $RepositoryRootPath 'artifacts\checkpoints'
+    if (-not (Test-Path -LiteralPath $destinationRoot -PathType Container)) {
+        New-Item -ItemType Directory -Path $destinationRoot -Force:$false -ErrorAction Stop | Out-Null
+    }
+    $stagedRuns = @(Get-ChildItem -LiteralPath $stagingRoot -Directory -Force -ErrorAction Stop)
+    $moved = 0
+    foreach ($run in $stagedRuns) {
+        if ($run.Name -notmatch '^run-[A-Za-z0-9][A-Za-z0-9._-]*$') {
+            throw "Training produced an unexpected checkpoint directory '$($run.Name)'; the candidate worktree was retained."
+        }
+        $destination = Join-Path $destinationRoot $run.Name
+        if (Test-Path -LiteralPath $destination) {
+            throw "Checkpoint promotion would overwrite existing recovery data at '$destination'; the candidate worktree was retained."
+        }
+        Move-Item -LiteralPath $run.FullName -Destination $destination -ErrorAction Stop
+        $moved++
+    }
+    return $moved
 }
 
 function Get-AutoresearchProcessTreeIds {
@@ -2542,7 +5008,7 @@ function Stop-AutoresearchProcessTree {
 function Wait-AutoresearchProcess {
     param(
         [Parameter(Mandatory)][object]$Process,
-        [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int]$TimeoutMilliseconds,
+        [Parameter(Mandatory)][ValidateRange(0, 2147483647)][int]$TimeoutMilliseconds,
         [switch]$MonitorIdlePolicy,
         [Parameter(DontShow)][scriptblock]$IdleStateProvider,
         [Parameter(DontShow)][scriptblock]$ProcessWaitProvider,
@@ -2725,7 +5191,10 @@ function Invoke-AutoresearchIteration {
     $preserveWorktreeOnGitFailure = $false
     $preserveWorktreeForReview = $false
     $preserveWorktreeForUncontainedProcess = $false
+    $preserveWorktreeForIsolation = $false
+    $sandboxChild = $null
     $cleanupError = $null
+    $isolationCleanupFailure = $false
 
     try {
         [void](Invoke-AutoresearchGit -GitArgs @('worktree','add',$worktreePath,$ExperimentBranch) -Cwd $sourceRoot)
@@ -2734,6 +5203,16 @@ function Invoke-AutoresearchIteration {
         # Edit step (skipped on the baseline run or when -NoAiEdit is set).
         if (-not $SkipAiEdit -and -not $BaselineRun) {
             $edit = Invoke-AiPoweredEdit -RepoRootPath $worktreePath -ResultsPath $ResultsPath
+            if ($edit -is [System.Collections.IDictionary] -and
+                $edit.Contains('DisclosureCancelled') -and [bool]$edit['DisclosureCancelled']) {
+                $status = 'cancelled'
+                Write-Json -Level info -Message 'AI provider request cancelled before training; no result row was added.'
+                return @{
+                    Commit = $null; ValBpb = 0.0; MemoryGb = 0.0; Status = $status
+                    Description = $description; ExperimentBranch = $ExperimentBranch
+                    WorktreePath = $worktreePath; ExitCode = $null
+                }
+            }
             if ($null -ne $edit) {
                 if ($edit.Description) { $description = $edit.Description }
                 if ($edit.NewContent) {
@@ -2804,20 +5283,60 @@ function Invoke-AutoresearchIteration {
         # Run training inside the same isolated worktree as the edit.
         $runLog = Join-Path $worktreePath 'run.log'
         $errFile = Join-Path $worktreePath 'run.err.log'
-        $checkpointRoot = Join-Path $sourceRoot 'artifacts\checkpoints'
-        $trainingArguments = 'run train.py --checkpoint-root "' + $checkpointRoot + '"'
+        $checkpointRoot = Join-Path $worktreePath 'artifacts\checkpoints'
         Write-Json -Level info -Message 'Iteration: starting uv run train.py' -Extra @{ commit = $shortSha; timeoutMin = $PerRunTimeoutMin; experimentBranch = $ExperimentBranch }
         Clear-ProviderApiKeyEnvironment
-        $proc = Start-Process -FilePath 'uv' -ArgumentList $trainingArguments `
-            -WorkingDirectory $worktreePath -NoNewWindow -PassThru `
-            -RedirectStandardOutput $runLog -RedirectStandardError $errFile
+        try {
+            $isolationSession = $script:AutoresearchIsolationSession
+            if ($null -eq $isolationSession) {
+                throw 'No active Windows isolation session exists for training.'
+            }
+            $sandboxChild = Start-AutoresearchTrainingChild -Session $isolationSession `
+                -WorktreePath $worktreePath -CheckpointRoot $checkpointRoot `
+                -StdoutPath $runLog -StderrPath $errFile
+            $proc = $sandboxChild.Process
+            Write-Json -Level info -Message 'Training child started with Windows AppContainer isolation' -Extra @{
+                commit = $shortSha
+                processId = $proc.Id
+                isolation = 'windows-appcontainer'
+                networkAccess = 'denied'
+                inheritedHandleCount = 3
+            }
+        } catch {
+            $preserveWorktreeForIsolation = $true
+            $isolationCleanupFailure = $true
+            $failure = [System.InvalidOperationException]::new(
+                "Training isolation failed after review; no unrestricted process ran. Candidate worktree retained at '$worktreePath'. $($_.Exception.Message)",
+                $_.Exception
+            )
+            $failure.Data['AutoresearchIsolationFailure'] = $true
+            throw $failure
+        }
         $waitResult = Wait-AutoresearchProcess -Process $proc `
             -TimeoutMilliseconds ([int]($PerRunTimeoutMin * 60 * 1000)) `
             -MonitorIdlePolicy:$MonitorIdlePolicy -IdleStateProvider $IdleStateProvider `
             -ProcessWaitProvider $ProcessWaitProvider -ProcessTreeStopper $ProcessTreeStopper `
             -CleanupGraceSeconds 15 -IdleCheckIntervalMilliseconds $IdleCheckIntervalMilliseconds
 
+        try {
+            Complete-AutoresearchTrainingChild -Child $sandboxChild
+            $sandboxChild = $null
+        } catch {
+            $preserveWorktreeForIsolation = $true
+            $failure = [System.InvalidOperationException]::new(
+                "Training isolation cleanup failed; the candidate worktree and checkpoint state were retained at '$worktreePath'. $($_.Exception.Message)",
+                $_.Exception
+            )
+            $failure.Data['AutoresearchIsolationFailure'] = $true
+            throw $failure
+        }
+
         if ($waitResult.Outcome -in @('idle-policy-activity', 'idle-state-unavailable')) {
+            try { [void](Move-AutoresearchIterationCheckpoints -WorktreePath $worktreePath -RepositoryRootPath $sourceRoot) }
+            catch {
+                $preserveWorktreeForIsolation = $true
+                throw "Checkpoint recovery could not be promoted safely; the candidate worktree was retained at '$worktreePath'. $($_.Exception.Message)"
+            }
             $status = $waitResult.Outcome
             Write-Json -Level warn -Message "Idle-only policy stopped the iteration because $($waitResult.IdlePolicyReason)" -Extra @{
                 status                 = $status
@@ -2887,6 +5406,11 @@ function Invoke-AutoresearchIteration {
         } else {
             $exitCode = $waitResult.ExitCode
         }
+        try { [void](Move-AutoresearchIterationCheckpoints -WorktreePath $worktreePath -RepositoryRootPath $sourceRoot) }
+        catch {
+            $preserveWorktreeForIsolation = $true
+            throw "Checkpoint recovery could not be promoted safely; the candidate worktree was retained at '$worktreePath'. $($_.Exception.Message)"
+        }
         [void](Invoke-CheckpointRetention -RepositoryRootPath $sourceRoot)
         # Merge stderr file into run.log so downstream parsing is unified.
         if (Test-Path -LiteralPath $errFile) {
@@ -2917,7 +5441,18 @@ function Invoke-AutoresearchIteration {
         }
     }
     finally {
-        if ($worktreeAdded -and -not $preserveWorktreeOnGitFailure -and -not $preserveWorktreeForReview -and -not $preserveWorktreeForUncontainedProcess) {
+        if ($null -ne $sandboxChild) {
+            try {
+                Complete-AutoresearchTrainingChild -Child $sandboxChild
+                $sandboxChild = $null
+            } catch {
+                $preserveWorktreeForIsolation = $true
+                $isolationCleanupFailure = $true
+                $cleanupError = "Training isolation cleanup failed; the worktree and recovery state were retained at '$worktreePath'. $($_.Exception.Message)"
+            }
+        }
+
+        if ($worktreeAdded -and -not $preserveWorktreeOnGitFailure -and -not $preserveWorktreeForReview -and -not $preserveWorktreeForUncontainedProcess -and -not $preserveWorktreeForIsolation) {
             $removeResult = Invoke-Git -GitArgs @('worktree','remove','--force',$worktreePath) -Cwd $sourceRoot
             if ($removeResult.ExitCode -eq 0) {
                 $worktreeRemoved = $true
@@ -2926,7 +5461,7 @@ function Invoke-AutoresearchIteration {
             }
         }
 
-        if ($worktreeRemoved -and -not $keepCommit -and -not $preserveWorktreeOnGitFailure -and -not $preserveWorktreeForReview -and -not $preserveWorktreeForUncontainedProcess) {
+        if ($worktreeRemoved -and -not $keepCommit -and -not $preserveWorktreeOnGitFailure -and -not $preserveWorktreeForReview -and -not $preserveWorktreeForUncontainedProcess -and -not $preserveWorktreeForIsolation) {
             $rewindResult = Invoke-Git -GitArgs @('branch','--force',$ExperimentBranch,$startCommit) -Cwd $sourceRoot
             if ($rewindResult.ExitCode -ne 0) {
                 $cleanupError = "Unable to discard the isolated experiment branch '$ExperimentBranch': $($rewindResult.Output)"
@@ -2940,7 +5475,14 @@ function Invoke-AutoresearchIteration {
             }
         }
 
-        if ($cleanupError) { throw $cleanupError }
+        if ($cleanupError) {
+            if ($isolationCleanupFailure) {
+                $failure = [System.InvalidOperationException]::new($cleanupError)
+                $failure.Data['AutoresearchIsolationFailure'] = $true
+                throw $failure
+            }
+            throw $cleanupError
+        }
     }
 
     return @{ Commit = $shortSha; ExitCode = $exitCode; ValBpb = $valBpb; MemoryGb = $memGb; Status = $status; Description = $description; ExperimentBranch = $ExperimentBranch; WorktreePath = $worktreePath }
@@ -3003,20 +5545,32 @@ function Read-AutoresearchLoopLockOwner {
 }
 
 function Format-AutoresearchLoopLockBusyMessage {
-    param([Parameter()][psobject]$Owner)
+    param(
+        [Parameter()][psobject]$Owner,
+        [ValidateSet('RunLoop', 'RunNow')][string]$RequestedWorkload = 'RunLoop'
+    )
+
+    $requestedLabel = if ($RequestedWorkload -eq 'RunLoop') { 'loop' } else { 'RunNow' }
 
     if ($null -ne $Owner) {
         $startTime = [string]$Owner.ProcessStartTimeUtc
         if ($Owner.ProcessStartTimeUtc -is [DateTime]) {
             $startTime = $Owner.ProcessStartTimeUtc.ToUniversalTime().ToString('o')
         }
-        return "Autoresearch loop busy: the repository lock is held (last recorded PID $($Owner.ProcessId), started $startTime). This invocation exited before touching repository, results, or logs."
+        if ([string]::IsNullOrWhiteSpace($startTime)) { $startTime = 'unknown start time' }
+        $ownerWorkloadProperty = $Owner.PSObject.Properties['Workload']
+        $ownerWorkload = if ($null -ne $ownerWorkloadProperty) { [string]$ownerWorkloadProperty.Value } else { '' }
+        if ([string]::IsNullOrWhiteSpace($ownerWorkload)) { $ownerWorkload = 'an earlier launcher' }
+        return "Autoresearch $requestedLabel busy: the repository lock is held; last recorded owner was $ownerWorkload (PID $($Owner.ProcessId), started $startTime). This invocation exited before starting its training workload or modifying run results."
     }
-    return 'Autoresearch loop busy: another process holds the repository lock. This invocation exited before touching repository, results, or logs.'
+    return "Autoresearch $requestedLabel busy: another process holds the repository lock. This invocation exited before starting its training workload or modifying run results."
 }
 
 function Enter-AutoresearchLoopLock {
-    param([Parameter(Mandatory)][string]$RepoRootPath)
+    param(
+        [Parameter(Mandatory)][string]$RepoRootPath,
+        [ValidateSet('RunLoop', 'RunNow')][string]$Workload = 'RunLoop'
+    )
 
     $identity = Get-AutoresearchLoopLockIdentity -RepoRootPath $RepoRootPath
     $mutex = [System.Threading.Mutex]::new($false, $identity.MutexName)
@@ -3085,6 +5639,7 @@ function Enter-AutoresearchLoopLock {
             ProcessId            = [int]$PID
             ProcessStartTimeUtc  = $processStartTimeUtc.ToString('o')
             ProcessStartTimeUtcTicks = [long]$processStartTimeUtc.Ticks
+            Workload             = $Workload
             RepositoryRoot       = $identity.RepositoryRoot
         }
         $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -3145,6 +5700,30 @@ function Exit-AutoresearchLoopLock {
             $Lock.Mutex.Dispose()
         }
     }
+}
+
+function Acquire-AutoresearchActionLock {
+    param([Parameter(Mandatory)][ValidateSet('RunLoop', 'RunNow')][string]$Workload)
+    $workloadLabel = if ($Workload -eq 'RunLoop') { 'loop' } else { 'RunNow' }
+
+    if ($null -ne $Script:AutoresearchLoopLock -and $Script:AutoresearchLoopLock.Acquired) {
+        return 0
+    }
+
+    try {
+        $lock = Enter-AutoresearchLoopLock -RepoRootPath $RepoRoot -Workload $Workload
+    } catch {
+        [Console]::Error.WriteLine("Autoresearch $workloadLabel could not acquire the repository lock: $($_.Exception.Message)")
+        return 1
+    }
+
+    if (-not $lock.Acquired) {
+        Write-Host (Format-AutoresearchLoopLockBusyMessage -Owner $lock.Owner -RequestedWorkload $Workload) -ForegroundColor Yellow
+        return 2
+    }
+
+    $Script:AutoresearchLoopLock = $lock
+    return 0
 }
 
 function Get-AutoresearchLoopTime {
@@ -3265,7 +5844,7 @@ function Invoke-AutoresearchLoopCore {
 
     $loopStartedAt = Get-AutoresearchLoopTime
     $deadline = if ($MaxLoopMinutes -gt 0) { $loopStartedAt.AddMinutes($MaxLoopMinutes) } else { [DateTime]::MaxValue }
-    Write-Json -Level info -Message 'Starting autoresearch loop' -Extra @{
+    $null = Write-RunStartMetadata -Message 'Starting autoresearch loop' -Extra @{
         repoRoot                         = $RepoRoot
         runLog                           = $Script:RunLogPath
         resultsTsv                       = $resultsPath
@@ -3364,6 +5943,12 @@ function Invoke-AutoresearchLoopCore {
             } elseif ($iterationException.Data.Contains('AutoresearchUncontainedProcess')) {
                 $fatalExitCode = 3
                 $iterationStatus = 'uncontained-process'
+            } elseif ($iterationException.Data.Contains('AutoresearchIsolationFailure')) {
+                $fatalExitCode = 5
+                $iterationStatus = 'isolation-failure'
+            } elseif ($iterationException.Data.Contains('AutoresearchAiPromptDisclosureFailure')) {
+                $fatalExitCode = 1
+                $iterationStatus = 'provider-disclosure-failure'
             }
         }
 
@@ -3380,6 +5965,24 @@ function Invoke-AutoresearchLoopCore {
         }
         if ($iterationStatus -ceq 'uncontained-process') {
             $fatalExitCode = 3
+        }
+
+        if ($iterationStatus -ceq 'cancelled') {
+            Write-AutoresearchLoopTerminalSummary -TerminalStatus 'cancelled' -ExitCode 0 `
+                -AttemptedIterations $attemptedIterations -SuccessfulIterations $successfulIterations `
+                -FailedIterations $failedIterations -ConsecutiveFailureCount $consecutiveFailures `
+                -FailureThreshold $MaxConsecutiveIterationFailures -ExperimentBranch $experimentBranch
+            Limit-RunLogs
+            return 0
+        }
+
+        if ($iterationStatus -ceq 'provider-disclosure-failure') {
+            Write-AutoresearchLoopTerminalSummary -TerminalStatus 'provider-disclosure-failure' -ExitCode 1 `
+                -AttemptedIterations $attemptedIterations -SuccessfulIterations $successfulIterations `
+                -FailedIterations $failedIterations -ConsecutiveFailureCount $consecutiveFailures `
+                -FailureThreshold $MaxConsecutiveIterationFailures -ExperimentBranch $experimentBranch
+            Limit-RunLogs
+            return 1
         }
 
         if ($iterationStatus -in @('idle-policy-activity', 'idle-state-unavailable')) {
@@ -3416,7 +6019,12 @@ function Invoke-AutoresearchLoopCore {
         }
 
         if ($fatalExitCode -ne 0) {
-            $terminalStatus = if ($fatalExitCode -eq 1) { 'git-verification-failure' } else { 'uncontained-process' }
+            $terminalStatus = switch ($fatalExitCode) {
+                1 { 'git-verification-failure'; break }
+                3 { 'uncontained-process'; break }
+                5 { 'isolation-failure'; break }
+                default { 'iteration-failure'; break }
+            }
             Write-AutoresearchLoopTerminalSummary -TerminalStatus $terminalStatus -ExitCode $fatalExitCode `
                 -AttemptedIterations $attemptedIterations -SuccessfulIterations $successfulIterations `
                 -FailedIterations $failedIterations -ConsecutiveFailureCount $consecutiveFailures `
@@ -3479,7 +6087,7 @@ function Invoke-AutoresearchLoop {
     if ($null -eq $lock -or -not $lock.Acquired) {
         $lock = Enter-AutoresearchLoopLock -RepoRootPath $RepoRoot
         if (-not $lock.Acquired) {
-            Write-Host (Format-AutoresearchLoopLockBusyMessage -Owner $lock.Owner) -ForegroundColor Yellow
+            Write-Host (Format-AutoresearchLoopLockBusyMessage -Owner $lock.Owner -RequestedWorkload 'RunLoop') -ForegroundColor Yellow
             return 2
         }
         $ownsLock = $true
@@ -3494,7 +6102,14 @@ function Invoke-AutoresearchLoop {
             }
             Write-Json -Level warn -Message 'Recovered a stale autoresearch repository lock owner' -Extra $recoveryDetails
         }
-        return Invoke-AutoresearchLoopCore
+        Assert-AutoresearchSourceCheckoutClean -RepoRootPath $RepoRoot
+        if (-not $NoAiEdit) { Assert-AutoresearchGeneratedCodeReviewAvailable }
+        $isolationSession = Initialize-AutoresearchIsolationSession -RepoRootPath $RepoRoot
+        try {
+            return Invoke-AutoresearchLoopCore
+        } finally {
+            Remove-AutoresearchIsolationSession -Session $isolationSession
+        }
     } finally {
         if ($ownsLock) {
             Exit-AutoresearchLoopLock -Lock $lock
@@ -3734,6 +6349,10 @@ function Invoke-TaskLaunchSupervisor {
         childCommandLine   = $plan.WorkloadCommand
         taskActionCommand  = $plan.TaskActionCommand
         childExitCode      = $null
+        attemptCount       = 0
+        terminalExitClass  = $null
+        terminalReason     = $null
+        schedulerRetryCount = 0
         finishedUtc        = $null
         provider           = $Provider
         model              = $Model
@@ -3742,6 +6361,31 @@ function Invoke-TaskLaunchSupervisor {
         logDir             = $LogDir
         statePath          = $plan.TaskLaunchStatePath
     }
+
+    $scheduledCredential = $null
+    if ($Provider -ne 'ollama') {
+        try {
+            $scheduledCredential = Get-ScheduledProviderCredential -ProviderName $Provider -SchedulerPolicy $SchedulerPolicy
+        } catch {
+            $state.status = 'credential-unavailable'
+            $state.terminalExitClass = 'credential-unavailable'
+            $state.terminalReason = 'scheduled-credential-unavailable'
+            $state.finishedUtc = (Get-Date).ToUniversalTime().ToString('o')
+            $state.failure = $_.Exception.Message
+            Write-TaskLaunchState -State $state
+            Write-Json -Level error -Message $_.Exception.Message -Extra @{
+                provider = $Provider
+                schedulerPolicy = $SchedulerPolicy
+                statePath = $plan.TaskLaunchStatePath
+                attemptCount = $state.attemptCount
+                terminalExitClass = $state.terminalExitClass
+                terminalReason = $state.terminalReason
+                schedulerRetryCount = $state.schedulerRetryCount
+            }
+            return 1
+        }
+    }
+
     Write-TaskLaunchState -State $state
     Write-Json -Level info -Message 'Task supervisor launching hidden run-loop child' -Extra @{
         parentPid         = $PID
@@ -3751,11 +6395,47 @@ function Invoke-TaskLaunchSupervisor {
         schedulerPolicy   = $SchedulerPolicy
     }
 
+    $scheduledApiKey = $null
     try {
-        $child = Start-Process -FilePath $plan.PowerShellPath -ArgumentList $plan.InnerArgList `
-            -WorkingDirectory $RepoRoot -WindowStyle Hidden -PassThru -Wait
+        if ($null -ne $scheduledCredential) {
+            $scheduledApiKey = $scheduledCredential.Credential.GetNetworkCredential().Password
+            if ([string]::IsNullOrWhiteSpace($scheduledApiKey)) {
+                throw 'The scheduled cloud credential was empty.'
+            }
+            $state.attemptCount = 1
+            Write-TaskLaunchState -State $state
+            $childResult = Start-ProtectedApiKeyChild -FilePath $plan.PowerShellPath -ArgumentList $plan.InnerArgList `
+                -WorkingDirectory $RepoRoot -ApiKeyReference ([ref]$scheduledApiKey) `
+                -PipeEnvironmentVariable $Script:ApiKeyPipeEnvironmentVariable -Hidden -OnProcessStarted {
+                    param([int]$ChildProcessId)
+                    $state.childPid = $ChildProcessId
+                    $state.status = 'running'
+                    $state.startedChildUtc = (Get-Date).ToUniversalTime().ToString('o')
+                    Write-TaskLaunchState -State $state
+                    Write-Json -Level info -Message 'Task supervisor protected child started' -Extra @{
+                        childPid = $ChildProcessId
+                        childCommand = $plan.WorkloadCommand
+                        statePath = $plan.TaskLaunchStatePath
+                    }
+                }
+            if ($null -eq $childResult) {
+                throw 'The protected workload child returned no result.'
+            }
+            $child = [pscustomobject]@{
+                Id = [int]$childResult.ProcessId
+                ExitCode = [int]$childResult.ExitCode
+            }
+        } else {
+            $state.attemptCount = 1
+            Write-TaskLaunchState -State $state
+            $child = Start-Process -FilePath $plan.PowerShellPath -ArgumentList $plan.InnerArgList `
+                -WorkingDirectory $RepoRoot -WindowStyle Hidden -PassThru -Wait
+        }
     } catch {
         $state.status = 'spawn-failed'
+        $state.terminalExitClass = 'child-spawn-failure'
+        $state.terminalReason = 'child-spawn-failure'
+        $state.schedulerRetryCount = 0
         $state.finishedUtc = (Get-Date).ToUniversalTime().ToString('o')
         $state.failure = $_.Exception.Message
         Write-TaskLaunchState -State $state
@@ -3763,18 +6443,32 @@ function Invoke-TaskLaunchSupervisor {
             statePath       = $plan.TaskLaunchStatePath
             childCommand    = $plan.WorkloadCommand
             taskActionCommand = $plan.TaskActionCommand
+            attemptCount = $state.attemptCount
+            terminalExitClass = $state.terminalExitClass
+            terminalReason = $state.terminalReason
+            schedulerRetryCount = $state.schedulerRetryCount
         }
         return 1
+    } finally {
+        $scheduledApiKey = $null
+        if ($null -ne $scheduledCredential -and $null -ne $scheduledCredential.Credential) {
+            $scheduledCredential.Credential.Password.Dispose()
+            $scheduledCredential.Credential = $null
+        }
     }
 
     $state.childPid = $child.Id
-    $state.status = 'running'
-    $state.startedChildUtc = (Get-Date).ToUniversalTime().ToString('o')
-    Write-TaskLaunchState -State $state
-    Write-Json -Level info -Message 'Task supervisor child started' -Extra @{
-        childPid        = $child.Id
-        childCommand    = $plan.WorkloadCommand
-        statePath       = $plan.TaskLaunchStatePath
+    if ($state.status -ne 'running') {
+        $state.status = 'running'
+        $state.startedChildUtc = (Get-Date).ToUniversalTime().ToString('o')
+        Write-TaskLaunchState -State $state
+        Write-Json -Level info -Message 'Task supervisor child started' -Extra @{
+            childPid        = $child.Id
+            childCommand    = $plan.WorkloadCommand
+            statePath       = $plan.TaskLaunchStatePath
+            attemptCount    = $state.attemptCount
+            schedulerRetryCount = $state.schedulerRetryCount
+        }
     }
 
     $exitCode = 1
@@ -3783,6 +6477,9 @@ function Invoke-TaskLaunchSupervisor {
         $exitCode = [int]$child.ExitCode
     } catch {
         $state.status = 'wait-failed'
+        $state.terminalExitClass = 'supervisor-error'
+        $state.terminalReason = 'child-exit-code-unavailable'
+        $state.schedulerRetryCount = 0
         $state.finishedUtc = (Get-Date).ToUniversalTime().ToString('o')
         $state.failure = $_.Exception.Message
         Write-TaskLaunchState -State $state
@@ -3790,11 +6487,19 @@ function Invoke-TaskLaunchSupervisor {
             childPid      = $child.Id
             statePath     = $plan.TaskLaunchStatePath
             childCommand  = $plan.WorkloadCommand
+            attemptCount = $state.attemptCount
+            terminalExitClass = $state.terminalExitClass
+            terminalReason = $state.terminalReason
+            schedulerRetryCount = $state.schedulerRetryCount
         }
         return 1
     }
 
     $state.childExitCode = $exitCode
+    $disposition = Get-TaskLaunchExitDisposition -ExitCode $exitCode
+    $state.terminalExitClass = $disposition.ExitClass
+    $state.terminalReason = $disposition.TerminalReason
+    $state.schedulerRetryCount = $disposition.SchedulerRetryCount
     $state.finishedUtc = (Get-Date).ToUniversalTime().ToString('o')
     $state.status = if ($exitCode -eq 0) { 'succeeded' } else { 'failed' }
     Write-TaskLaunchState -State $state
@@ -3804,6 +6509,10 @@ function Invoke-TaskLaunchSupervisor {
             exitCode     = $exitCode
             childCommand = $plan.WorkloadCommand
             statePath    = $plan.TaskLaunchStatePath
+            attemptCount = $state.attemptCount
+            terminalExitClass = $state.terminalExitClass
+            terminalReason = $state.terminalReason
+            schedulerRetryCount = $state.schedulerRetryCount
         }
     } else {
         Write-Json -Level error -Message 'Task supervisor child exited with failure' -Extra @{
@@ -3811,6 +6520,10 @@ function Invoke-TaskLaunchSupervisor {
             exitCode     = $exitCode
             childCommand = $plan.WorkloadCommand
             statePath    = $plan.TaskLaunchStatePath
+            attemptCount = $state.attemptCount
+            terminalExitClass = $state.terminalExitClass
+            terminalReason = $state.terminalReason
+            schedulerRetryCount = $state.schedulerRetryCount
         }
     }
 
@@ -4141,8 +6854,10 @@ function Get-TaskXml {
     $task.Settings.AllowDemandStart = $true
     $task.Settings.DisallowStartIfOnBatteries = $false
     $task.Settings.StopIfGoingOnBatteries = $false
-    $task.Settings.RestartCount = 3
-    $task.Settings.RestartInterval = 'PT5M'
+    # Task Scheduler applies RestartOnFailure to task failure generally; it
+    # cannot distinguish transient iterations from idle stops or cancellation.
+    # Keep transient retries inside the bounded RunLoop policy instead.
+    $task.Settings.RestartCount = 0
     $task.Settings.RunOnlyIfIdle = [bool]$policy.UsesIdleGate
     # Set idle-end behavior explicitly. The disposable-VM check verifies how
     # Task Scheduler handles the supervisor and its descendants on activity.
@@ -4194,6 +6909,94 @@ function Enable-TaskHistoryLog {
     }
 }
 
+function Assert-LauncherTaskXml {
+    param(
+        [AllowEmptyString()][string]$Xml,
+        [string]$DefinitionDescription = 'Generated'
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Xml)) {
+        throw [System.InvalidOperationException]::new(
+            "$DefinitionDescription scheduled task XML is empty; no task was changed."
+        )
+    }
+
+    try {
+        [xml]$definition = $Xml
+    } catch {
+        throw [System.InvalidOperationException]::new(
+            "$DefinitionDescription scheduled task XML is invalid; no task was changed.",
+            $_.Exception
+        )
+    }
+
+    if ($null -eq $definition.DocumentElement -or $definition.DocumentElement.LocalName -ne 'Task') {
+        throw [System.InvalidOperationException]::new(
+            "$DefinitionDescription scheduled task XML has no Task root; no task was changed."
+        )
+    }
+
+    return $Xml
+}
+
+function Get-LauncherErrorExitCode {
+    param([Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord)
+
+    if ($null -ne $ErrorRecord.Exception -and
+        [string]$ErrorRecord.Exception.Data['FailureCode'] -eq 'ScheduledTaskRollbackFailed') {
+        return 2
+    }
+
+    return 1
+}
+
+function Get-TaskLaunchExitDisposition {
+    param([Parameter(Mandatory)][int]$ExitCode)
+
+    switch ($ExitCode) {
+        0 {
+            $exitClass = 'success-or-policy-stop'
+            $terminalReason = 'child-exit-zero'
+            break
+        }
+        1 {
+            $exitClass = 'child-failure'
+            $terminalReason = 'child-exit-nonzero'
+            break
+        }
+        2 {
+            $exitClass = 'already-running'
+            $terminalReason = 'workload-lock-busy'
+            break
+        }
+        3 {
+            $exitClass = 'process-cleanup-failure'
+            $terminalReason = 'uncontained-process'
+            break
+        }
+        4 {
+            $exitClass = 'loop-terminal-failure'
+            $terminalReason = 'loop-failure-limit-or-no-success-deadline'
+            break
+        }
+        5 {
+            $exitClass = 'isolation-failure'
+            $terminalReason = 'isolation-failure'
+            break
+        }
+        default {
+            $exitClass = 'unexpected-child-exit'
+            $terminalReason = "unexpected-exit-code-$ExitCode"
+        }
+    }
+
+    return [pscustomobject]@{
+        ExitClass           = $exitClass
+        TerminalReason      = $terminalReason
+        SchedulerRetryCount = 0
+    }
+}
+
 function Get-RegisteredLauncherTask {
     $t = Get-ScheduledTask -TaskPath $Script:TaskPath -TaskName $Script:TaskName -ErrorAction SilentlyContinue
     if (-not $t) { $t = Get-ScheduledTask -TaskName $Script:TaskName -ErrorAction SilentlyContinue }
@@ -4202,14 +7005,54 @@ function Get-RegisteredLauncherTask {
 
 function Register-LauncherTask {
     Initialize-LauncherStorage
+    Assert-ScheduledProviderCredentialAvailable -ProviderName $Provider -SchedulerPolicy $SchedulerPolicy
     $plan = Get-TaskLauncherPlan
     $policy = Get-SchedulerPolicyInfo -Policy $SchedulerPolicy
     $existing = Get-RegisteredLauncherTask
+
     if ($existing) {
-        Write-Json -Level info -Message "Existing task $($Script:TaskName) found; replacing"
-        Unregister-ScheduledTask -TaskPath $existing.TaskPath -TaskName $existing.TaskName -Confirm:$false
+        $existingTaskName = [string]$existing.TaskName
+        $existingTaskPath = [string]$existing.TaskPath
+        if (-not [string]::Equals($existingTaskName, $Script:TaskName, [System.StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals($existingTaskPath, $Script:TaskPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $unexpectedTaskPathMessage = "A scheduled task named '$($Script:TaskName)' exists outside the configured " +
+                'task path. No task was changed. Remove or migrate that task explicitly, then retry registration.'
+            throw [System.InvalidOperationException]::new(
+                $unexpectedTaskPathMessage
+            )
+        }
     }
-    Write-Json -Level info -Message "Registering scheduled task $($Script:TaskPath)$($Script:TaskName) with $($policy.DisplayName) policy" -Extra @{
+
+    $xml = Assert-LauncherTaskXml -Xml (Get-TaskXml -Plan $plan)
+    $previousXml = $null
+    if ($existing) {
+        try {
+            $previousXml = Export-ScheduledTask `
+                -TaskName $existingTaskName `
+                -TaskPath $existingTaskPath `
+                -ErrorAction Stop
+        } catch {
+            $exportFailureMessage = 'The existing scheduled task could not be exported for safe replacement. ' +
+                'No task was changed. Check Task Scheduler permissions and retry.'
+            throw [System.InvalidOperationException]::new(
+                $exportFailureMessage,
+                $_.Exception
+            )
+        }
+
+        try {
+            $previousXml = Assert-LauncherTaskXml -Xml $previousXml -DefinitionDescription 'Previous'
+        } catch {
+            throw [System.InvalidOperationException]::new(
+                'The existing scheduled task definition could not be validated for rollback. No task was changed.',
+                $_.Exception
+            )
+        }
+    }
+
+    $registerMessage = 'Registering scheduled task {0}{1} with {2} policy' -f `
+        $Script:TaskPath, $Script:TaskName, $policy.DisplayName
+    Write-Json -Level info -Message $registerMessage -Extra @{
         schedulerPolicy = $SchedulerPolicy
         powerShellPath  = $plan.PowerShellPath
         policySummary   = $policy.Summary
@@ -4217,10 +7060,53 @@ function Register-LauncherTask {
         requiresDesktop = $policy.RequiresDesktopSession
         idleGate        = $policy.UsesIdleGate
     }
-    $xml = Get-TaskXml -Plan $plan
 
-    Register-ScheduledTask -TaskName $Script:TaskName -TaskPath $Script:TaskPath `
-        -Xml $xml | Out-Null
+    $registrationParameters = @{
+        TaskName      = $Script:TaskName
+        TaskPath      = $Script:TaskPath
+        Xml           = $xml
+        ErrorAction   = 'Stop'
+    }
+    if ($existing) {
+        $registrationParameters.Force = $true
+    }
+
+    try {
+        Register-ScheduledTask @registrationParameters | Out-Null
+    } catch {
+        $registrationException = $_.Exception
+        if (-not $existing) {
+            $registrationFailureMessage = 'Scheduled task registration failed. No previous task existed to restore; ' +
+                'check Task Scheduler permissions and retry.'
+            throw [System.InvalidOperationException]::new(
+                $registrationFailureMessage,
+                $registrationException
+            )
+        }
+
+        try {
+            Register-ScheduledTask -TaskName $existingTaskName -TaskPath $existingTaskPath `
+                -Xml $previousXml -Force -ErrorAction Stop | Out-Null
+        } catch {
+            $rollbackFailureMessage = 'Scheduled task replacement failed and rollback failed. ' +
+                'Task state may be incomplete; inspect Task Scheduler and restore the previous definition ' +
+                'before relying on or retrying the schedule.'
+            $rollbackFailure = [System.InvalidOperationException]::new(
+                $rollbackFailureMessage,
+                $_.Exception
+            )
+            $rollbackFailure.Data['FailureCode'] = 'ScheduledTaskRollbackFailed'
+            throw $rollbackFailure
+        }
+
+        $restoredFailureMessage = 'Scheduled task replacement failed; the previous task definition was restored. ' +
+            'Check Task Scheduler permissions and retry.'
+        throw [System.InvalidOperationException]::new(
+            $restoredFailureMessage,
+            $registrationException
+        )
+    }
+
     Enable-TaskHistoryLog
     Write-Json -Level info -Message "Registered scheduled task $($Script:TaskPath)$($Script:TaskName)" -Extra @{
         schedule             = $ScheduleFrequency
@@ -4255,6 +7141,393 @@ $Script:ProviderModels = @{
     openai    = @('gpt-4o','gpt-4o-mini','gpt-4-turbo','o1','o1-mini')
     anthropic = @('claude-3-5-sonnet-latest','claude-3-5-haiku-latest','claude-3-opus-latest')
     azure     = @('gpt-4o','gpt-4o-mini','gpt-4-turbo')
+}
+
+function Get-LaunchGuiLiveSetting {
+    param([Parameter(Mandatory)][System.Windows.DependencyObject]$Element)
+
+    $getMethod = [System.Windows.Automation.AutomationProperties].GetMethod('GetLiveSetting')
+    if ($null -eq $getMethod) { return 'Off' }
+    return [string]$getMethod.Invoke($null, @($Element))
+}
+
+function Set-LaunchGuiAutomationState {
+    param(
+        [Parameter(Mandatory)][System.Windows.DependencyObject]$Element,
+        [Parameter(Mandatory)][string]$ItemStatus,
+        [ValidateSet('Off','Polite','Assertive')][string]$LiveSetting = 'Polite',
+        [switch]$Notify
+    )
+
+    [System.Windows.Automation.AutomationProperties]::SetItemStatus($Element, $ItemStatus)
+    $setMethod = [System.Windows.Automation.AutomationProperties].GetMethod('SetLiveSetting')
+    if ($null -ne $setMethod) {
+        try {
+            $settingType = $setMethod.GetParameters()[1].ParameterType
+            $setting = [System.Enum]::Parse($settingType, $LiveSetting)
+            $null = $setMethod.Invoke($null, @($Element, $setting))
+        } catch {
+            throw 'The launcher could not update UI Automation notification settings.'
+        }
+    }
+
+    if ($Notify) {
+        if ($Element -isnot [System.Windows.UIElement]) {
+            throw 'The launcher could not notify UI Automation about this control.'
+        }
+        $peer = [System.Windows.Automation.Peers.UIElementAutomationPeer]::CreatePeerForElement(
+            [System.Windows.UIElement]$Element
+        )
+        if ($null -eq $peer) { throw 'The launcher could not create a UI Automation peer for this control.' }
+        $peer.RaiseAutomationEvent([System.Windows.Automation.Peers.AutomationEvents]::LiveRegionChanged)
+    }
+}
+
+function Get-LaunchGuiProviderDisplayName {
+    param([Parameter(Mandatory)][ValidateSet('ollama','openai','anthropic','azure')][string]$Provider)
+
+    switch ($Provider) {
+        'ollama'    { return 'Ollama' }
+        'openai'    { return 'OpenAI' }
+        'anthropic' { return 'Anthropic' }
+        'azure'     { return 'Azure OpenAI' }
+    }
+}
+
+function Update-LaunchGuiProviderState {
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Controls,
+        [Parameter(Mandatory)][string]$Provider,
+        [System.Windows.DependencyObject]$AnnouncementTarget
+    )
+
+    if (-not $Script:ProviderModels.ContainsKey($Provider)) {
+        throw "Unsupported provider selection '$Provider'. Choose a listed provider and retry."
+    }
+    foreach ($name in 'CbModel','CbHost','LblAzEp','TxtAzEp','LblAzDp','TxtAzDp','PbApiKey') {
+        if (-not $Controls.Contains($name) -or $null -eq $Controls[$name]) {
+            throw "The launcher could not update provider controls because '$name' is unavailable. Close and reopen the launcher."
+        }
+    }
+
+    $models = @($Script:ProviderModels[$Provider])
+    if ($models.Count -eq 0) { throw "No models are configured for '$Provider'. Choose another provider and retry." }
+
+    $azureVisibility = if ($Provider -eq 'azure') {
+        [System.Windows.Visibility]::Visible
+    } else {
+        [System.Windows.Visibility]::Collapsed
+    }
+    $providerName = Get-LaunchGuiProviderDisplayName -Provider $Provider
+    $providerDetails = switch ($Provider) {
+        'ollama' { 'The Ollama endpoint is enabled. An API key is not required.' }
+        'openai' { 'The API key is required. The Ollama endpoint and Azure fields are unavailable.' }
+        'anthropic' { 'The API key is required. The Ollama endpoint and Azure fields are unavailable.' }
+        'azure' { 'The API key is required. Azure endpoint and deployment fields are visible and required.' }
+    }
+    $providerStatus = "Selected provider: $providerName. $($models.Count) models available. $providerDetails"
+    $providerControlName = switch ($Provider) {
+        'ollama'    { 'PrvOllama' }
+        'openai'    { 'PrvOpenAI' }
+        'anthropic' { 'PrvAnthropic' }
+        'azure'     { 'PrvAzure' }
+    }
+    $providerControl = if ($null -ne $AnnouncementTarget) { $AnnouncementTarget } else { $Controls[$providerControlName] }
+    if ($null -eq $providerControl) {
+        throw "The launcher could not locate the $providerName provider choice. Close and reopen the launcher."
+    }
+    $hostStatus = if ($Provider -eq 'ollama') {
+        'Enabled. Enter or choose the Ollama endpoint.'
+    } else {
+        'Disabled. Select Ollama to edit this endpoint.'
+    }
+    $azureStatus = if ($Provider -eq 'azure') {
+        'Visible and required for Azure OpenAI.'
+    } else {
+        'Available only when Azure OpenAI is selected.'
+    }
+
+    $previousModels = @($Controls.CbModel.Items)
+    $previousSelection = $Controls.CbModel.SelectedItem
+    $previousHostEnabled = [bool]$Controls.CbHost.IsEnabled
+    $previousAzureVisibility = @{}
+    foreach ($name in 'LblAzEp','TxtAzEp','LblAzDp','TxtAzDp') {
+        $previousAzureVisibility[$name] = $Controls[$name].Visibility
+    }
+    $previousStatuses = @{}
+    foreach ($name in 'CbModel','CbHost','TxtAzEp','TxtAzDp','PbApiKey') {
+        $previousStatuses[$name] = [System.Windows.Automation.AutomationProperties]::GetItemStatus($Controls[$name])
+    }
+    $previousLiveSettings = @{}
+    foreach ($name in 'CbModel','CbHost','TxtAzEp','TxtAzDp','PbApiKey') {
+        $previousLiveSettings[$name] = Get-LaunchGuiLiveSetting -Element $Controls[$name]
+    }
+    $previousProviderStatus = [System.Windows.Automation.AutomationProperties]::GetItemStatus($providerControl)
+    $previousProviderLiveSetting = Get-LaunchGuiLiveSetting -Element $providerControl
+
+    try {
+        $Controls.CbModel.Items.Clear()
+        foreach ($model in $models) { $null = $Controls.CbModel.Items.Add([string]$model) }
+        $Controls.CbModel.SelectedIndex = 0
+        foreach ($name in 'LblAzEp','TxtAzEp','LblAzDp','TxtAzDp') {
+            $Controls[$name].Visibility = $azureVisibility
+        }
+        $Controls.CbHost.IsEnabled = ($Provider -eq 'ollama')
+
+        Set-LaunchGuiAutomationState -Element $Controls.CbModel `
+            -ItemStatus "Models for $providerName. $($models.Count) choices available." -LiveSetting Polite
+        Set-LaunchGuiAutomationState -Element $Controls.CbHost -ItemStatus $hostStatus -LiveSetting Polite
+        Set-LaunchGuiAutomationState -Element $Controls.TxtAzEp -ItemStatus "Azure endpoint: $azureStatus" -LiveSetting Polite
+        Set-LaunchGuiAutomationState -Element $Controls.TxtAzDp -ItemStatus "Azure deployment: $azureStatus" -LiveSetting Polite
+        $apiKeyStatus = if ($Provider -eq 'ollama') { 'Not required for Ollama.' } else { "Required for $providerName." }
+        Set-LaunchGuiAutomationState -Element $Controls.PbApiKey -ItemStatus $apiKeyStatus -LiveSetting Polite
+        Set-LaunchGuiAutomationState -Element $providerControl -ItemStatus $providerStatus `
+            -LiveSetting Polite -Notify:($null -ne $AnnouncementTarget)
+    } catch {
+        try {
+            $Controls.CbModel.Items.Clear()
+            foreach ($model in $previousModels) { $null = $Controls.CbModel.Items.Add($model) }
+            $Controls.CbModel.SelectedItem = $previousSelection
+            $Controls.CbHost.IsEnabled = $previousHostEnabled
+            foreach ($name in 'LblAzEp','TxtAzEp','LblAzDp','TxtAzDp') {
+                $Controls[$name].Visibility = $previousAzureVisibility[$name]
+            }
+            foreach ($name in $previousStatuses.Keys) {
+                Set-LaunchGuiAutomationState -Element $Controls[$name] `
+                    -ItemStatus ([string]$previousStatuses[$name]) `
+                    -LiveSetting ([string]$previousLiveSettings[$name])
+            }
+            Set-LaunchGuiAutomationState -Element $providerControl `
+                -ItemStatus ([string]$previousProviderStatus) -LiveSetting $previousProviderLiveSetting
+        } catch {
+            throw 'Provider controls could not be updated or restored. Close and reopen the launcher before continuing.'
+        }
+        throw
+    }
+}
+
+function Update-LaunchGuiScheduleState {
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Controls,
+        [Parameter(Mandatory)][ValidateSet('Hourly','Daily','Weekly')][string]$Frequency,
+        [System.Windows.DependencyObject]$AnnouncementTarget
+    )
+
+    $options = Get-ScheduleTimeOptions -Frequency $Frequency
+    $defaultValue = Get-ScheduleTimeDefault -Frequency $Frequency
+    if ($options.Count -eq 0 -or $options -notcontains $defaultValue) {
+        throw "No valid time choices are available for the $Frequency schedule. Choose another frequency and retry."
+    }
+    $label = switch ($Frequency) {
+        'Hourly' { 'Minute of hour' }
+        'Weekly' { 'Day of week' }
+        default { 'Time of day (HH:mm, local)' }
+    }
+    $scheduleStatus = switch ($Frequency) {
+        'Hourly' { 'Hourly schedule selected. The time field chooses a minute of the hour.' }
+        'Weekly' { 'Weekly schedule selected. The time field chooses a day of the week.' }
+        default { 'Daily schedule selected. The time field chooses a local time of day.' }
+    }
+
+    $previousItems = @($Controls.CbTime.Items)
+    $previousSelection = $Controls.CbTime.SelectedItem
+    $previousLabel = [string]$Controls.LblTime.Text
+    $previousTimeStatus = [System.Windows.Automation.AutomationProperties]::GetItemStatus($Controls.CbTime)
+    $previousFrequencyStatus = if ($null -ne $AnnouncementTarget) {
+        [System.Windows.Automation.AutomationProperties]::GetItemStatus($AnnouncementTarget)
+    } else { '' }
+    $previousTimeLiveSetting = Get-LaunchGuiLiveSetting -Element $Controls.CbTime
+    $previousFrequencyLiveSetting = if ($null -ne $AnnouncementTarget) {
+        Get-LaunchGuiLiveSetting -Element $AnnouncementTarget
+    } else { 'Off' }
+
+    try {
+        $Controls.CbTime.SelectedIndex = -1
+        $Controls.CbTime.Items.Clear()
+        foreach ($option in $options) { $null = $Controls.CbTime.Items.Add([string]$option) }
+        $Controls.LblTime.Text = $label
+        $index = [array]::IndexOf($options, $defaultValue)
+        $Controls.CbTime.SelectedIndex = $index
+        Set-LaunchGuiAutomationState -Element $Controls.CbTime `
+            -ItemStatus "$scheduleStatus $($options.Count) choices available." -LiveSetting Polite
+        $frequencyControl = if ($null -ne $AnnouncementTarget) { $AnnouncementTarget } else { $Controls.CbFreq }
+        Set-LaunchGuiAutomationState -Element $frequencyControl `
+            -ItemStatus $scheduleStatus -LiveSetting Polite -Notify:($null -ne $AnnouncementTarget)
+    } catch {
+        try {
+            $Controls.CbTime.SelectedIndex = -1
+            $Controls.CbTime.Items.Clear()
+            foreach ($option in $previousItems) { $null = $Controls.CbTime.Items.Add($option) }
+            $Controls.CbTime.SelectedItem = $previousSelection
+            $Controls.LblTime.Text = $previousLabel
+            Set-LaunchGuiAutomationState -Element $Controls.CbTime `
+                -ItemStatus ([string]$previousTimeStatus) -LiveSetting $previousTimeLiveSetting
+            if ($null -ne $AnnouncementTarget) {
+                Set-LaunchGuiAutomationState -Element $AnnouncementTarget `
+                    -ItemStatus ([string]$previousFrequencyStatus) -LiveSetting $previousFrequencyLiveSetting
+            }
+        } catch {
+            throw 'Schedule controls could not be updated or restored. Close and reopen the launcher before continuing.'
+        }
+        throw
+    }
+}
+
+function Update-LaunchGuiPolicyState {
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Controls,
+        [Parameter(Mandatory)][ValidateSet('Interactive','IdleOnly','Unattended')][string]$Policy,
+        [System.Windows.DependencyObject]$AnnouncementTarget
+    )
+
+    $info = Get-SchedulerPolicyInfo -Policy $Policy
+    $previousSummary = [string]$Controls.TxtPolicySummary.Text
+    $previousStatus = [System.Windows.Automation.AutomationProperties]::GetItemStatus($Controls.TxtPolicySummary)
+    $previousLiveSetting = Get-LaunchGuiLiveSetting -Element $Controls.TxtPolicySummary
+    $previousTargetStatus = if ($null -ne $AnnouncementTarget) {
+        [System.Windows.Automation.AutomationProperties]::GetItemStatus($AnnouncementTarget)
+    } else { '' }
+    $previousTargetLiveSetting = if ($null -ne $AnnouncementTarget) {
+        Get-LaunchGuiLiveSetting -Element $AnnouncementTarget
+    } else { 'Off' }
+    try {
+        $Controls.TxtPolicySummary.Text = $info.Summary
+        if ($null -ne $AnnouncementTarget) {
+            Set-LaunchGuiAutomationState -Element $AnnouncementTarget `
+                -ItemStatus "Selected scheduler policy: $Policy." -LiveSetting Polite
+        }
+        Set-LaunchGuiAutomationState -Element $Controls.TxtPolicySummary `
+            -ItemStatus "Scheduler policy: $Policy. $($info.Summary)" -LiveSetting Polite `
+            -Notify:($null -ne $AnnouncementTarget)
+    } catch {
+        try {
+            $Controls.TxtPolicySummary.Text = $previousSummary
+            Set-LaunchGuiAutomationState -Element $Controls.TxtPolicySummary `
+                -ItemStatus ([string]$previousStatus) -LiveSetting $previousLiveSetting
+            if ($null -ne $AnnouncementTarget) {
+                Set-LaunchGuiAutomationState -Element $AnnouncementTarget `
+                    -ItemStatus ([string]$previousTargetStatus) -LiveSetting $previousTargetLiveSetting
+            }
+        } catch {
+            throw 'Scheduler policy details could not be updated or restored. Close and reopen the launcher before continuing.'
+        }
+        throw
+    }
+}
+
+function Get-LaunchGuiValidationIssue {
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Snapshot)
+
+    if ([string]$Snapshot.Action -notin @('RunNow','RegisterRun')) { return $null }
+    $provider = [string]$Snapshot.Provider
+    if (-not $Script:ProviderModels.ContainsKey($provider)) {
+        throw 'The selected provider is not supported. Choose a listed provider and retry.'
+    }
+    $providerName = Get-LaunchGuiProviderDisplayName -Provider $provider
+    if ([string]::IsNullOrWhiteSpace([string]$Snapshot.Model)) {
+        return [pscustomobject]@{ ControlName = 'CbModel'; Message = "Choose a model for $providerName before continuing." }
+    }
+    if ($provider -eq 'ollama' -and [string]::IsNullOrWhiteSpace([string]$Snapshot.OllamaHost)) {
+        return [pscustomobject]@{ ControlName = 'CbHost'; Message = 'Enter an Ollama base URL before continuing.' }
+    }
+    if ($provider -ne 'ollama' -and [string]::IsNullOrWhiteSpace([string]$Snapshot.ApiKey)) {
+        return [pscustomobject]@{
+            ControlName = 'PbApiKey'
+            Message = "Enter the $providerName API key before continuing. The key is used only in memory and is not saved."
+        }
+    }
+    if ($provider -eq 'azure' -and [string]::IsNullOrWhiteSpace([string]$Snapshot.AzureEndpoint)) {
+        return [pscustomobject]@{ ControlName = 'TxtAzEp'; Message = 'Enter the Azure OpenAI endpoint URL before continuing.' }
+    }
+    if ($provider -eq 'azure' -and [string]::IsNullOrWhiteSpace([string]$Snapshot.AzureDeployment)) {
+        return [pscustomobject]@{ ControlName = 'TxtAzDp'; Message = 'Enter the Azure OpenAI deployment name before continuing.' }
+    }
+    return $null
+}
+
+function Set-LaunchGuiValidationFeedback {
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Controls,
+        [Parameter(Mandatory)]$Issue
+    )
+
+    if (-not $Controls.Contains([string]$Issue.ControlName) -or $null -eq $Controls[[string]$Issue.ControlName]) {
+        throw 'The launcher could not focus the invalid setting. Close and reopen the dialog, then retry.'
+    }
+    Clear-LaunchGuiValidationFeedback -Controls $Controls
+    $control = $Controls[[string]$Issue.ControlName]
+    $Controls['_ValidationState'] = [pscustomobject]@{
+        Control = $control
+        HelpText = [System.Windows.Automation.AutomationProperties]::GetHelpText($control)
+        ItemStatus = [System.Windows.Automation.AutomationProperties]::GetItemStatus($control)
+        LiveSetting = Get-LaunchGuiLiveSetting -Element $control
+    }
+    $helpText = [System.Windows.Automation.AutomationProperties]::GetHelpText($control)
+    [System.Windows.Automation.AutomationProperties]::SetHelpText(
+        $control,
+        $(if ([string]::IsNullOrWhiteSpace($helpText)) { "Validation error: $($Issue.Message)" } else { "$helpText Validation error: $($Issue.Message)" })
+    )
+    Set-LaunchGuiAutomationState -Element $control `
+        -ItemStatus "Error: $($Issue.Message)" -LiveSetting Assertive -Notify
+    return $control
+}
+
+function Clear-LaunchGuiValidationFeedback {
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Controls)
+
+    $state = $Controls['_ValidationState']
+    if ($null -eq $state) { return }
+    [System.Windows.Automation.AutomationProperties]::SetHelpText($state.Control, [string]$state.HelpText)
+    Set-LaunchGuiAutomationState -Element $state.Control `
+        -ItemStatus ([string]$state.ItemStatus) -LiveSetting 'Polite' -Notify
+    $Controls['_ValidationState'] = $null
+}
+
+function Invoke-LaunchGuiValidationFeedback {
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Controls,
+        [Parameter(Mandatory)]$Issue,
+        [scriptblock]$DialogPresenter
+    )
+
+    $invalidControl = Set-LaunchGuiValidationFeedback -Controls $Controls -Issue $Issue
+    try {
+        if ($null -ne $DialogPresenter) {
+            & $DialogPresenter ([string]$Issue.Message)
+        } else {
+            [void][System.Windows.MessageBox]::Show(
+                [string]$Issue.Message,
+                'Launcher settings need attention',
+                [System.Windows.MessageBoxButton]::OK,
+                [System.Windows.MessageBoxImage]::Warning
+            )
+        }
+    } finally {
+        $invalidControl.BringIntoView()
+        if (-not $invalidControl.Focus() -and -not $invalidControl.IsKeyboardFocusWithin) {
+            throw 'The launcher could not move focus to the setting that needs correction. The dialog remains open; try again or reopen the launcher.'
+        }
+    }
+    return $invalidControl
+}
+
+function Invoke-LaunchGuiSubmissionValidation {
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Controls,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Snapshot,
+        [scriptblock]$DialogPresenter
+    )
+
+    $issue = Get-LaunchGuiValidationIssue -Snapshot $Snapshot
+    if ($null -ne $issue) {
+        $feedbackParameters = @{ Controls = $Controls; Issue = $issue }
+        if ($null -ne $DialogPresenter) { $feedbackParameters.DialogPresenter = $DialogPresenter }
+        $null = Invoke-LaunchGuiValidationFeedback @feedbackParameters
+        return [pscustomobject]@{ Accepted = $false; Issue = $issue }
+    }
+
+    Clear-LaunchGuiValidationFeedback -Controls $Controls
+    return [pscustomobject]@{ Accepted = $true; Issue = $null }
 }
 
 function Read-LaunchDefaults {
@@ -4367,6 +7640,20 @@ function Initialize-LaunchConfig {
     }
 }
 
+function Show-LaunchGuiErrorDialog {
+    param(
+        [Parameter(Mandatory)][string]$Message,
+        [string]$Title = 'Autoresearch launcher error'
+    )
+
+    [void][System.Windows.MessageBox]::Show(
+        $Message,
+        $Title,
+        [System.Windows.MessageBoxButton]::OK,
+        [System.Windows.MessageBoxImage]::Error
+    )
+}
+
 function Invoke-GuiSafe {
     param(
         [Parameter(Mandatory)][string]$Context,
@@ -4375,13 +7662,25 @@ function Invoke-GuiSafe {
     try {
         & $Action
     } catch {
-        $msg = "GUI error in $Context : $($_.Exception.Message)"
-        try { Write-Json -Level error -Message $msg } catch {}
-        Write-DebugLog $msg -Extra @{
-            context    = $Context
-            exception  = $_.Exception.GetType().FullName
-            stackTrace = $_.ScriptStackTrace
+        $exceptionType = $_.Exception.GetType().FullName
+        $msg = "The launcher could not complete $Context. Your current values remain in the dialog. Try the action again. If the problem continues, close and reopen the launcher."
+        $safeDetails = @{ context = $Context; exceptionType = $exceptionType }
+        try { Write-Json -Level error -Message $msg -Extra $safeDetails } catch {}
+        if ($_.Exception.Message -like 'Aggregate launcher log write or rotation failed*') {
+            try {
+                [void][System.Windows.MessageBox]::Show(
+                    $_.Exception.Message,
+                    'Autoresearch logging error',
+                    [System.Windows.MessageBoxButton]::OK,
+                    [System.Windows.MessageBoxImage]::Error
+                )
+            } catch {
+                Write-Host $msg -ForegroundColor Red
+            }
+        } else {
+            try { Show-LaunchGuiErrorDialog -Message $msg } catch { Write-Host $msg -ForegroundColor Red }
         }
+        try { Write-DebugLog $msg -Extra $safeDetails } catch {}
     }
 }
 
@@ -4418,15 +7717,15 @@ function Show-LaunchGui {
         <GroupBox Header="AI Provider" Padding="6" Margin="0,0,0,6">
           <StackPanel>
             <WrapPanel Margin="0,0,0,6">
-              <RadioButton x:Name="PrvOllama" GroupName="prv" TabIndex="6" IsChecked="True" Margin="0,0,8,4"><TextBlock Text="Ollama (local)" TextWrapping="Wrap"/></RadioButton>
+              <RadioButton x:Name="PrvOllama" GroupName="prv" TabIndex="6" IsChecked="True" Margin="0,0,8,4"><TextBlock Text="Ollama (local by default)" TextWrapping="Wrap"/></RadioButton>
               <RadioButton x:Name="PrvOpenAI" GroupName="prv" TabIndex="7" Margin="0,0,8,4"><TextBlock Text="OpenAI" TextWrapping="Wrap"/></RadioButton>
               <RadioButton x:Name="PrvAnthropic" GroupName="prv" TabIndex="8" Margin="0,0,8,4"><TextBlock Text="Anthropic" TextWrapping="Wrap"/></RadioButton>
               <RadioButton x:Name="PrvAzure" GroupName="prv" TabIndex="9" Margin="0,0,8,4"><TextBlock Text="Azure OpenAI" TextWrapping="Wrap"/></RadioButton>
             </WrapPanel>
             <TextBlock x:Name="LblModel" Text="Model" TextWrapping="Wrap" Margin="0,0,0,2"/>
             <ComboBox x:Name="CbModel" TabIndex="10" HorizontalAlignment="Stretch" MinWidth="260" Margin="0,0,0,6" AutomationProperties.LabeledBy="{Binding ElementName=LblModel}" AutomationProperties.HelpText="Choose the model used by the selected provider."/>
-            <TextBlock x:Name="LblHost" Text="Ollama host (Ollama only)" TextWrapping="Wrap" Margin="0,0,0,2"/>
-            <ComboBox x:Name="CbHost" TabIndex="11" HorizontalAlignment="Stretch" MinWidth="260" IsEditable="True" Margin="0,0,0,6" AutomationProperties.LabeledBy="{Binding ElementName=LblHost}" AutomationProperties.HelpText="Enter the Ollama base URL when Ollama is selected.">
+            <TextBlock x:Name="LblHost" Text="Ollama endpoint (loopback is local; remote endpoints require preview)" TextWrapping="Wrap" Margin="0,0,0,2"/>
+            <ComboBox x:Name="CbHost" TabIndex="11" HorizontalAlignment="Stretch" MinWidth="260" IsEditable="True" Margin="0,0,0,6" AutomationProperties.LabeledBy="{Binding ElementName=LblHost}" AutomationProperties.HelpText="Enter the Ollama base URL. A loopback endpoint is local to this device; a non-loopback or unverified endpoint requires review before prompt data is sent. This makes no claim about data retention.">
           <ComboBoxItem Content="http://127.0.0.1:11434" IsSelected="True"/>
           <ComboBoxItem Content="http://localhost:11434"/>
         </ComboBox>
@@ -4484,6 +7783,11 @@ function Show-LaunchGui {
             Write-DebugLog "Show-LaunchGui: FindName returned null for '$n'"
         }
     }
+    $script:LaunchGuiInitializing = $true
+    $script:LaunchGuiRestoringState = $false
+    $script:LaunchGuiProvider = 'ollama'
+    $script:LaunchGuiScheduleFrequency = 'Daily'
+    $script:LaunchGuiPolicy = 'IdleOnly'
 
     # Apply Frequency -> Time dropdown rebuild. Defined as a script-scoped
     # function so it can be invoked both directly and from event handlers
@@ -4492,44 +7796,74 @@ function Show-LaunchGui {
     # under WPF, and the previous null-then-rebind pattern intermittently
     # left CbTime stale on SelectionChanged.
     function script:Update-CbTimeForFrequency {
+        param([switch]$Announce)
+
+        if ($script:LaunchGuiRestoringState) { return }
+
         $freqItem = $script:C.CbFreq.SelectedItem
         $freq = if ($null -ne $freqItem) {
             if ($freqItem -is [System.Windows.Controls.ComboBoxItem]) { [string]$freqItem.Content }
             else { [string]$freqItem }
         } else { 'Daily' }
         Write-DebugLog "Update-CbTimeForFrequency: freq='$freq' (selectedType=$(if ($null -ne $freqItem){$freqItem.GetType().Name}else{'<null>'}))"
-        $opts = @(Get-ScheduleTimeOptions -Frequency $freq)
-        Write-DebugLog "Update-CbTimeForFrequency: option count=$($opts.Count) first='$($opts[0])' last='$($opts[-1])'"
-        $script:C.CbTime.SelectedIndex = -1
-        $script:C.CbTime.Items.Clear()
-        foreach ($o in $opts) { $null = $script:C.CbTime.Items.Add([string]$o) }
-        $script:C.LblTime.Text = switch ($freq) {
-            'Hourly' { 'Minute of hour' }
-            'Weekly' { 'Day of week' }
-            default  { 'Time of day (HH:mm, local)' }
+        $announcementTarget = if ($Announce -and -not $script:LaunchGuiInitializing) { $script:C.CbFreq } else { $null }
+        $previousFrequency = $script:LaunchGuiScheduleFrequency
+        try {
+            Update-LaunchGuiScheduleState -Controls $script:C -Frequency $freq -AnnouncementTarget $announcementTarget
+            $script:LaunchGuiScheduleFrequency = $freq
+        } catch {
+            $previousItem = @($script:C.CbFreq.Items | Where-Object { [string]$_.Content -eq $previousFrequency } | Select-Object -First 1)
+            if ($previousItem.Count -gt 0) {
+                $script:LaunchGuiRestoringState = $true
+                try {
+                    $script:C.CbFreq.SelectedItem = $previousItem[0]
+                    $null = $script:C.CbFreq.Focus()
+                } finally {
+                    $script:LaunchGuiRestoringState = $false
+                }
+            }
+            throw
         }
-        $defVal = Get-ScheduleTimeDefault -Frequency $freq
-        $idx = [array]::IndexOf($opts, $defVal)
-        if ($idx -ge 0) { $script:C.CbTime.SelectedIndex = $idx }
-        Write-DebugLog "Update-CbTimeForFrequency: applied label='$($script:C.LblTime.Text)' defaultVal='$defVal' selectedIndex=$($script:C.CbTime.SelectedIndex) itemsCount=$($script:C.CbTime.Items.Count)"
+        Write-DebugLog "Update-CbTimeForFrequency: applied label='$($script:C.LblTime.Text)' selectedIndex=$($script:C.CbTime.SelectedIndex) itemsCount=$($script:C.CbTime.Items.Count)"
     }
 
     $script:C.CbFreq.add_SelectionChanged({
         Invoke-GuiSafe -Context 'CbFreq.SelectionChanged' -Action {
             Write-DebugLog "CbFreq.SelectionChanged fired"
-            script:Update-CbTimeForFrequency
+            script:Update-CbTimeForFrequency -Announce
         }
     })
 
     function script:Update-ModelsForProvider {
         param([string]$Prv)
+        if ($script:LaunchGuiRestoringState) { return }
         Write-DebugLog "Update-ModelsForProvider: prv='$Prv'"
-        $script:C.CbModel.Items.Clear()
-        foreach ($m in $Script:ProviderModels[$Prv]) { $null = $script:C.CbModel.Items.Add($m) }
-        $script:C.CbModel.SelectedIndex = 0
-        $azVis = if ($Prv -eq 'azure') { 'Visible' } else { 'Collapsed' }
-        foreach ($k in 'LblAzEp','TxtAzEp','LblAzDp','TxtAzDp') { $script:C[$k].Visibility = $azVis }
-        $script:C.CbHost.IsEnabled = ($Prv -eq 'ollama')
+        $previousProvider = $script:LaunchGuiProvider
+        $announcementTarget = if ($script:LaunchGuiInitializing) { $null } else {
+            switch ($Prv) {
+                'ollama'    { $script:C.PrvOllama }
+                'openai'    { $script:C.PrvOpenAI }
+                'anthropic' { $script:C.PrvAnthropic }
+                'azure'     { $script:C.PrvAzure }
+                default     { $null }
+            }
+        }
+        try {
+            Clear-LaunchGuiValidationFeedback -Controls $script:C
+            Update-LaunchGuiProviderState -Controls $script:C -Provider $Prv -AnnouncementTarget $announcementTarget
+            $script:LaunchGuiProvider = $Prv
+        } catch {
+            if ($previousProvider -and $script:C.ContainsKey("Prv$previousProvider")) {
+                $script:LaunchGuiRestoringState = $true
+                try {
+                    $script:C["Prv$previousProvider"].IsChecked = $true
+                    $null = $script:C["Prv$previousProvider"].Focus()
+                } finally {
+                    $script:LaunchGuiRestoringState = $false
+                }
+            }
+            throw
+        }
     }
 
     $script:C.PrvOllama.Add_Checked({ Invoke-GuiSafe -Context 'PrvOllama.Checked' -Action { script:Update-ModelsForProvider 'ollama' } })
@@ -4540,11 +7874,39 @@ function Show-LaunchGui {
     Invoke-GuiSafe -Context 'initial-populateModels' -Action { script:Update-ModelsForProvider 'ollama' }
 
     function script:Update-PolicySummary {
+        if ($script:LaunchGuiRestoringState) { return }
         $policy = if ($script:C.PolInteractive.IsChecked) { 'Interactive' }
         elseif ($script:C.PolUnattended.IsChecked) { 'Unattended' }
         else { 'IdleOnly' }
+        $announcementTarget = if ($script:LaunchGuiInitializing) { $null } else {
+            switch ($policy) {
+                'Interactive' { $script:C.PolInteractive }
+                'Unattended'  { $script:C.PolUnattended }
+                default       { $script:C.PolIdleOnly }
+            }
+        }
+        $previousPolicy = $script:LaunchGuiPolicy
+        try {
+            Update-LaunchGuiPolicyState -Controls $script:C -Policy $policy -AnnouncementTarget $announcementTarget
+            $script:LaunchGuiPolicy = $policy
+        } catch {
+            if ($previousPolicy) {
+                $previousControl = switch ($previousPolicy) {
+                    'Interactive' { $script:C.PolInteractive }
+                    'Unattended'  { $script:C.PolUnattended }
+                    default       { $script:C.PolIdleOnly }
+                }
+                $script:LaunchGuiRestoringState = $true
+                try {
+                    $previousControl.IsChecked = $true
+                    $null = $previousControl.Focus()
+                } finally {
+                    $script:LaunchGuiRestoringState = $false
+                }
+            }
+            throw
+        }
         $info = Get-SchedulerPolicyInfo -Policy $policy
-        $script:C.TxtPolicySummary.Text = $info.Summary
         Write-DebugLog "Update-PolicySummary: policy='$policy' summary='$($info.Summary)'"
     }
 
@@ -4594,6 +7956,7 @@ function Show-LaunchGui {
     }
 
     Invoke-GuiSafe -Context 'initial-policySummary' -Action { script:Update-PolicySummary }
+    $script:LaunchGuiInitializing = $false
 
     $Script:GuiResult = $null
     function script:Get-GuiSnapshot {
@@ -4648,6 +8011,15 @@ function Show-LaunchGui {
     $script:C.BtnOK.Add_Click({
         Invoke-GuiSafe -Context 'BtnOK.Click' -Action {
             $Script:GuiResult = script:Get-GuiSnapshot
+            $submissionValidation = Invoke-LaunchGuiSubmissionValidation -Controls $script:C -Snapshot $Script:GuiResult
+            if (-not $submissionValidation.Accepted) {
+                Write-DebugLog 'BtnOK.Click: required provider value missing' -Extra @{
+                    provider = $Script:GuiResult.Provider
+                    field = $submissionValidation.Issue.ControlName
+                    action = $Script:GuiResult.Action
+                }
+                return
+            }
             Write-DebugLog "BtnOK.Click: snapshot collected" -Extra @{
                 provider = $Script:GuiResult.Provider
                 model    = $Script:GuiResult.Model
@@ -4703,18 +8075,10 @@ if (Test-TruthyEnvValue $env:AUTORESEARCH_DOT_SOURCE_ONLY) {
 }
 
 try {
-    if ($RunLoop) {
-        try {
-            $loopLock = Enter-AutoresearchLoopLock -RepoRootPath $RepoRoot
-        } catch {
-            [Console]::Error.WriteLine("Autoresearch loop could not acquire the repository lock: $($_.Exception.Message)")
-            exit 1
-        }
-        if (-not $loopLock.Acquired) {
-            Write-Host (Format-AutoresearchLoopLockBusyMessage -Owner $loopLock.Owner) -ForegroundColor Yellow
-            exit 2
-        }
-        $Script:AutoresearchLoopLock = $loopLock
+    if ($RunNow -or $RunLoop) {
+        $requestedWorkload = if ($RunNow) { 'RunNow' } else { 'RunLoop' }
+        $lockExitCode = Acquire-AutoresearchActionLock -Workload $requestedWorkload
+        if ($lockExitCode -ne 0) { exit ([int]$lockExitCode) }
     }
 
     Initialize-LauncherStorage
@@ -4778,6 +8142,12 @@ try {
             'Update'      { $Update = $true }
         }
     }
+    if (($RunNow -or $RunLoop) -and
+        ($null -eq $Script:AutoresearchLoopLock -or -not $Script:AutoresearchLoopLock.Acquired)) {
+        $requestedWorkload = if ($RunNow) { 'RunNow' } else { 'RunLoop' }
+        $lockExitCode = Acquire-AutoresearchActionLock -Workload $requestedWorkload
+        if ($lockExitCode -ne 0) { exit ([int]$lockExitCode) }
+    }
     if ($Unregister) {
         Unregister-LauncherTask
         exit 0
@@ -4785,6 +8155,14 @@ try {
     if ($TaskSupervisor) {
         $code = Invoke-TaskLaunchSupervisor
         exit ([int]$code)
+    }
+    if ($RunNow -and $Script:AutoresearchLoopLock.RecoveredStaleOwner) {
+        $recoveryDetails = @{ staleOwnerRecovered = $true }
+        if ($null -ne $Script:AutoresearchLoopLock.PreviousOwner) {
+            $recoveryDetails.staleOwnerProcessId = $Script:AutoresearchLoopLock.PreviousOwner.ProcessId
+            $recoveryDetails.staleOwnerStartTimeUtc = $Script:AutoresearchLoopLock.PreviousOwner.ProcessStartTimeUtc
+        }
+        Write-Json -Level warn -Message 'Recovered a stale autoresearch repository lock owner' -Extra $recoveryDetails
     }
     Invoke-Preflight
     if ($Update) {
@@ -4821,8 +8199,8 @@ try {
 } catch {
     $errMessage = $_.Exception.Message
     try { Write-Json -Level error -Message $errMessage } catch {}
-    Write-Error $errMessage
-    exit 1
+    Write-Error $errMessage -ErrorAction Continue
+    exit (Get-LauncherErrorExitCode -ErrorRecord $_)
 } finally {
     if ($null -ne $Script:AutoresearchLoopLock) {
         $loopLock = $Script:AutoresearchLoopLock

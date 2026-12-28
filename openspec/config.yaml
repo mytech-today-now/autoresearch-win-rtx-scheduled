@@ -8,6 +8,11 @@ schema: spec-driven
 #     Tech stack: TypeScript, React, Node.js
 #     We use conventional commits
 #     Domain: e-commerce platform
+context: |
+  For any issue derived from a report, inspect this configuration, the active OpenSpec change list, relevant current source, and tests before selecting a change. Cite current source paths and observable acceptance criteria in the issue-specific proposal.
+  Reuse an existing change only when its scope and acceptance criteria match both the finding and current implementation. Otherwise create one narrowly scoped change through the current OpenSpec CLI.
+  Task checklists and artifact timestamps describe planning progress; they do not prove current behavior or authorize a lifecycle decision. Ask the change owner before recording a change as current or historical, editing existing task history, syncing specifications, or archiving. Preserve planning documents and history while the decision is pending. After the owner confirms, capture read-only `openspec status --change <change-id>` and `openspec list` output.
+  Report generation and report review never create, update, close, or archive Beads or OpenSpec work items. A separately requested tracker update is a distinct action: check configuration, search for a match, create at most one scoped record with evidence and acceptance criteria, and verify it with the tracker's `show` command. Never initialize an unconfigured tracker.
 
 # Per-artifact rules (optional)
 # Add custom rules for specific artifacts.
